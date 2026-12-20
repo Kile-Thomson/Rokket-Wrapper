@@ -7,7 +7,18 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
-## [Unreleased]
+## [0.1.27] - 2026-12-20
+
+The model picker reads the list from Claude Code and Codex. Each model has its own effort menu. Default uses the CLI setting.
+
+- Claude Code applies a model or effort change on the next prompt and resumes the conversation.
+- Codex uses the selected effort for new and resumed chats. The context display uses the window size Codex reports.
+- Fixed the first launch for users who chose Codex in VS Code settings.
+- Fixed the Claude cost display. Earlier turns counted again with each reply.
+- After an upgrade, RokketWrapper asks you to pick a model if it cannot identify the previous provider.
+- Stop now cancels a history restore and the Telegram messages waiting on it.
+
+## [Earlier fixes]
 
 ### Fixed
 - `npm run compile` now works. README and CONTRIBUTING document it as the build command, but the script didn't exist in `package.json` (only `build` did); it's now an alias for `npm run build`

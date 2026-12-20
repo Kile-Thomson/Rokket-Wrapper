@@ -157,12 +157,12 @@ export function handleExtensionUiRequest(msg: Msg<'extension_ui_request'>): void
   } else if (msg.method === "setStatus" && msg.statusText) {
     // Status text — could update footer
   } else if (msg.method === "setWidget") {
-    renderWidget(msg.widgetKey as string, msg.widgetLines, msg.widgetPlacement as string | undefined);
+    renderWidget(msg.widgetKey as string, msg.widgetLines);
   } else if (msg.method === "set_editor_text" && msg.text) {
     deps.promptInput.value = msg.text;
     deps.autoResize();
   } else if (msg.method === "select" || msg.method === "confirm" || msg.method === "input") {
-    uiDialogs.handleRequest(msg as Record<string, unknown>);
+    uiDialogs.handleRequest(msg);
   }
 }
 

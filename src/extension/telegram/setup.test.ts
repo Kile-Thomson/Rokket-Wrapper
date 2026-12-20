@@ -53,7 +53,7 @@ const mockWithProgress = vi.fn(async (_opts: unknown, task: (progress: unknown, 
   const cancelToken = { isCancellationRequested: false, onCancellationRequested: vi.fn() } as unknown as vscode.CancellationToken;
   return task({}, cancelToken);
 });
-const mockExecuteCommand = vi.fn(async () => undefined);
+const mockExecuteCommand = vi.fn(async (_command: string) => undefined);
 
 const mockSecrets = createMockSecretStorage();
 const mockConfig = createMockWorkspaceConfig();
@@ -71,7 +71,7 @@ vi.mock("vscode", () => ({
     getConfiguration: () => mockConfig,
   },
   commands: {
-    executeCommand: (...args: unknown[]) => mockExecuteCommand(...(args as [unknown])),
+    executeCommand: (command: string) => mockExecuteCommand(command),
   },
   ProgressLocation: { Notification: 15 },
   ConfigurationTarget: { Global: 1 },

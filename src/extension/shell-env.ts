@@ -19,6 +19,7 @@ const KNOWN_BIN_DIRS_UNIX: string[] = [
 
 // Static well-known bin directories for Windows.
 const KNOWN_BIN_DIRS_WIN: string[] = [
+  path.join(os.homedir(), ".local", "bin"),
   path.join(os.homedir(), "AppData", "Roaming", "npm"),  // npm global (Windows default)
   path.join(os.homedir(), ".volta", "bin"),              // volta
   path.join(os.homedir(), "AppData", "Roaming", "nvm"),  // nvm-windows

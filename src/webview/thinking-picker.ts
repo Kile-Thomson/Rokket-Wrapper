@@ -18,12 +18,16 @@ interface ThinkingOption {
 }
 
 const THINKING_OPTIONS: ThinkingOption[] = [
-  { level: "off",     label: "Off",     description: "No extended effort" },
+  { level: "off",     label: "Default", description: "Use CLI settings" },
+  { level: "none",    label: "None",    description: "No reasoning" },
   { level: "minimal", label: "Minimal", description: "Brief internal reasoning" },
   { level: "low",     label: "Low",     description: "Light effort" },
   { level: "medium",  label: "Medium",  description: "Moderate effort" },
   { level: "high",    label: "High",    description: "Deep effort" },
-  { level: "xhigh",   label: "Max",     description: "Maximum effort" },
+  { level: "xhigh",   label: "Extra high", description: "Extra reasoning" },
+  { level: "max",     label: "Max",     description: "Maximum effort" },
+  { level: "ultra",   label: "Ultra",   description: "Use ultra effort" },
+  { level: "persistent", label: "Persistent", description: "Long tasks" },
 ];
 
 // ============================================================
@@ -61,14 +65,12 @@ export function toggle(): void {
 }
 
 export function show(): void {
-  // Don't show if model doesn't support reasoning
-  if (!currentModelSupportsReasoning()) {
-    return;
-  }
+  const options = getAvailableOptions();
+  if (options.length === 0) return;
   triggerEl = saveFocus();
   visible = true;
   activeIndex = -1;
-  render();
+  render(options);
 }
 
 export function hide(): void {
@@ -78,66 +80,45 @@ export function hide(): void {
     focusTrapHandler = null;
   }
   pickerEl.classList.add("gsd-hidden");
+  pickerEl.onkeydown = null;
   pickerEl.innerHTML = "";
   restoreFocus(triggerEl);
   triggerEl = null;
 }
 
-/** Re-render if visible (called when thinking level changes externally) */
+/** Revalidate the open picker after a model, effort, or catalog update. */
 export function refresh(): void {
-  if (visible) render();
+  if (!visible) return;
+  const options = getAvailableOptions();
+  if (options.length === 0) {
+    hide();
+  } else {
+    render(options);
+  }
 }
 
 // ============================================================
 // Model capability detection
 // ============================================================
 
-function currentModelSupportsReasoning(): boolean {
-  if (!state.model) return false;
+function getAvailableOptions(): ThinkingOption[] {
+  const selected = state.model;
+  if (!selected) return [];
 
-  // If models list is loaded, use the authoritative reasoning flag
-  if (state.modelsLoaded) {
-    const modelInfo = state.availableModels.find(
-      (m) => m.id === state.model!.id && m.provider === state.model!.provider
-    );
-    return modelInfo?.reasoning === true;
-  }
+  const model = state.availableModels.find(m => m.id === selected.id && m.provider === selected.provider);
+  if (state.modelsLoaded && model?.reasoning !== true) return [];
 
-  // Models not loaded yet — default to showing the dropdown.
-  // The backend's setThinkingLevel will clamp to valid levels anyway.
-  return true;
-}
-
-function currentModelSupportsXhigh(): boolean {
-  if (!state.model) return false;
-  const id = state.model.id.toLowerCase();
-  // Matches supportsXhigh() in pi-ai — Opus 4.6 / 4.7 expose the "max" effort tier.
-  return (
-    id.includes("opus-4-6") ||
-    id.includes("opus-4.6") ||
-    id.includes("opus-4-7") ||
-    id.includes("opus-4.7")
-  );
-}
-
-function getAvailableLevels(): ThinkingOption[] {
-  if (!currentModelSupportsReasoning()) {
-    return [THINKING_OPTIONS[0]]; // only "off"
-  }
-  if (currentModelSupportsXhigh()) {
-    return THINKING_OPTIONS; // all including xhigh
-  }
-  return THINKING_OPTIONS.filter((o) => o.level !== "xhigh"); // standard 5
+  // Use conservative levels before discovery or for a matching legacy row only.
+  const levels: readonly ThinkingLevel[] = model?.effortLevels ?? ["low", "medium", "high"];
+  const options = THINKING_OPTIONS.filter(o => o.level === "off" || levels.includes(o.level));
+  return options.length > 1 ? options : [];
 }
 
 // ============================================================
 // Rendering
 // ============================================================
 
-function render(): void {
-  if (!visible) return;
-
-  const levels = getAvailableLevels();
+function render(levels: ThinkingOption[]): void {
   const currentLevel = state.thinkingLevel || "off";
 
   const parts: string[] = [];
@@ -147,7 +128,7 @@ function render(): void {
   </div>`);
 
   // Set initial activeIndex to current level
-  if (activeIndex < 0) {
+  if (activeIndex < 0 || activeIndex >= levels.length) {
     activeIndex = levels.findIndex(o => o.level === currentLevel);
     if (activeIndex < 0) activeIndex = 0;
   }
@@ -226,7 +207,7 @@ function render(): void {
   });
 
   // Arrow key navigation
-  pickerEl.addEventListener("keydown", (e: KeyboardEvent) => {
+  pickerEl.onkeydown = (e: KeyboardEvent) => {
     if (e.key === "ArrowDown") {
       e.preventDefault();
       activeIndex = Math.min(activeIndex + 1, totalItems - 1);
@@ -243,7 +224,7 @@ function render(): void {
       e.preventDefault();
       hide();
     }
-  });
+  };
 
   function focusActiveItem(): void {
     items.forEach((el, i) => {

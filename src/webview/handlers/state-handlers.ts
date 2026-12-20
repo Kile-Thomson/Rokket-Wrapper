@@ -57,8 +57,11 @@ export function handleState(msg: Msg<'state'>): void {
   const deps = getDeps();
   const data = msg.data;
   if (data) {
-    if (data.model) {
-      state.model = data.model;
+    if ("model" in data) {
+      if (state.model?.id !== data.model?.id || state.model?.provider !== data.model?.provider) {
+        delete state.sessionStats.contextWindow;
+      }
+      state.model = data.model ?? null;
     }
     if ("thinkingLevel" in data) {
       state.thinkingLevel = data.thinkingLevel ?? null;
@@ -67,7 +70,7 @@ export function handleState(msg: Msg<'state'>): void {
       state.isStreaming = data.isStreaming || false;
     }
     state.isPending = false;
-    state.isCompacting = data.isCompacting || false;
+    if ("isCompacting" in data) state.isCompacting = data.isCompacting || false;
     if (data.cwd) state.cwd = data.cwd;
     if (data.autoCompactionEnabled != null) {
       state.sessionStats.autoCompactionEnabled = data.autoCompactionEnabled;
@@ -164,6 +167,7 @@ export function handleAvailableModels(msg: Msg<'available_models'>): void {
     name: m.name || m.id,
     provider: m.provider,
     reasoning: m.reasoning || false,
+    effortLevels: m.effortLevels,
     contextWindow: m.contextWindow,
   }));
   state.modelsLoaded = true;
@@ -189,7 +193,7 @@ export function handleThinkingLevelChanged(msg: Msg<'thinking_level_changed'>): 
   deps.updateHeaderUI();
   deps.updateFooterUI();
   thinkingPicker.refresh();
-  toasts.show(`Thinking: ${state.thinkingLevel}`);
+  toasts.show(`Thinking: ${state.thinkingLevel === "off" ? "default" : state.thinkingLevel}`);
 }
 
 export function handleSessionList(msg: Msg<'session_list'>): void {

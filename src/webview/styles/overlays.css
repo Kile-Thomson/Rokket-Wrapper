@@ -300,6 +300,8 @@
 
 .gsd-thinking-picker-list {
   padding: 4px 0;
+  max-height: 55vh;
+  overflow-y: auto;
 }
 
 .gsd-thinking-picker-item {

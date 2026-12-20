@@ -1,25 +1,16 @@
-import { spawn, ChildProcess } from "child_process";
+import type { ChildProcess } from "child_process";
+import spawn from "cross-spawn";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { createCliEnvironment, resolveCliExecutable } from "../cli-executable";
 import { IAgentProvider } from "./IAgentProvider";
-import { resolveShellEnv, mergeShellEnv, getKnownBinDirs } from "../shell-env";
+import { resolveShellEnv } from "../shell-env";
 
-// ============================================================
-// CodexProvider — @openai/codex CLI wrapper
-// Uses `codex exec --json --full-auto` for the first turn, then
-// `codex exec resume <threadId> --json --full-auto` for continuations.
-// Each turn spawns a fresh process; Codex restores history via its
-// on-disk session store (thread_id).
-// ============================================================
-
+// Each turn uses a fresh Codex process. The CLI restores history on resume.
 interface CodexThreadStarted {
   type: "thread.started";
   thread_id: string;
-}
-
-interface CodexTurnStarted {
-  type: "turn.started";
 }
 
 interface CodexAgentMessageItem {
@@ -61,29 +52,32 @@ interface CodexTurnCompleted {
   usage?: CodexUsage;
 }
 
-interface CodexError {
-  type: "error";
-  message: string;
+interface CodexTurnFailed {
+  type: "turn.failed";
 }
 
 type CodexEvent =
   | CodexThreadStarted
-  | CodexTurnStarted
   | CodexItemStarted
   | CodexItemCompleted
   | CodexTurnCompleted
-  | CodexError;
+  | CodexTurnFailed;
+
+interface CodexTurn {
+  child?: ChildProcess;
+  finished: boolean;
+  model: string | null;
+  startedAt: number;
+}
 
 export class CodexProvider extends IAgentProvider {
   private workingDir: string = process.cwd();
   private threadId: string | null = null;
-  private activeProcess: ChildProcess | null = null;
-  private lineBuffer = "";
+  private activeTurn: CodexTurn | null = null;
   private _model: string | null = null;
   private _effort: string | null = null;
-  private turnStartTime = 0;
 
-  constructor(private readonly codexPath: string = process.platform === "win32" ? "codex.cmd" : "codex") {
+  constructor(private readonly codexPath: string | (() => string) = "codex") {
     super();
   }
 
@@ -95,99 +89,106 @@ export class CodexProvider extends IAgentProvider {
 
   async start(workingDir: string): Promise<void> {
     this.workingDir = workingDir;
-    this.emit("log", `CodexProvider started in ${workingDir}`);
+    this.emit("log", "CodexProvider started");
   }
 
   async prompt(text: string, images?: Array<{ data: string; mimeType: string }>): Promise<void> {
-    // Write images to temp files; pass them via `-i <file>` flags which the codex CLI
-    // forwards to the model as image attachments.
-    const tempFiles: string[] = [];
-    if (images && images.length > 0) {
-      const tmpDir = os.tmpdir();
-      const writes = images.map(async (img, i) => {
-        const ext = (img.mimeType.split("/")[1] ?? "png").replace(/[^a-z0-9]/gi, "");
-        const filePath = path.join(tmpDir, `codex-img-${Date.now()}-${i}.${ext}`);
-        await fs.promises.writeFile(filePath, Buffer.from(img.data, "base64"));
-        return filePath;
-      });
-      const newFiles = await Promise.all(writes);
-      tempFiles.push(...newFiles);
-      this.emit("log", `[codex] attaching ${tempFiles.length} image(s) via -i flags`);
+    const previous = this.activeTurn;
+    const turn: CodexTurn = { finished: false, model: this._model, startedAt: Date.now() };
+    this.activeTurn = turn;
+    if (previous && !previous.finished) previous.child?.kill("SIGTERM");
+
+    let tempDir: string | undefined;
+    const cleanup = () => {
+      if (tempDir) fs.rm(tempDir, { recursive: true, force: true }, () => {});
+    };
+    let child: ChildProcess | undefined;
+    try {
+      const tempFiles: string[] = [];
+      if (images?.length) {
+        tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "codex-img-"));
+        for (const [index, image] of images.entries()) {
+          const ext = (image.mimeType.split("/")[1] ?? "png").replace(/[^a-z0-9]/gi, "");
+          const file = path.join(tempDir, `${index}.${ext}`);
+          await fs.promises.writeFile(file, Buffer.from(image.data, "base64"));
+          tempFiles.push(file);
+        }
+      }
+
+      const shellEnv = await resolveShellEnv();
+      if (this.activeTurn !== turn) {
+        cleanup();
+        return;
+      }
+      const cwd = this.workingDir;
+      const env = createCliEnvironment(cwd, shellEnv);
+      turn.model = this._model;
+      const command = typeof this.codexPath === "function" ? this.codexPath() : this.codexPath;
+      const executable = resolveCliExecutable(command, env);
+      if (executable) {
+        child = spawn(executable, this.buildArgs(tempFiles), {
+          cwd,
+          env,
+          stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+        });
+      }
+    } catch {
+      cleanup();
+      if (this.activeTurn !== turn) return;
+      this.activeTurn = null;
+      throw new Error("Could not prepare the Codex turn");
     }
 
-    this.emit("agent_start");
-    this.turnStartTime = Date.now();
+    if (!child) {
+      cleanup();
+      this.activeTurn = null;
+      throw new Error("Codex CLI not found");
+    }
+    turn.child = child;
 
-    const shellEnv = await resolveShellEnv();
-    const env = mergeShellEnv(
-      { ...process.env } as Record<string, string>,
-      shellEnv,
-      getKnownBinDirs(),
-    );
-
-    const args = this.buildArgs(tempFiles);
-    this.emit("log", `[codex] spawning: ${this.codexPath} exec ... cwd=${this.workingDir}`);
-
-    this.lineBuffer = "";
-    const child = spawn(this.codexPath, args, {
-      cwd: this.workingDir,
-      env,
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-      // .cmd files on Windows must be spawned via the shell
-      shell: process.platform === "win32",
-    });
-    this.activeProcess = child;
-
+    let lineBuffer = "";
     child.stdout!.setEncoding("utf8");
     child.stdout!.on("data", (chunk: string) => {
-      this.lineBuffer += chunk;
-      const lines = this.lineBuffer.split("\n");
-      this.lineBuffer = lines.pop() ?? "";
+      if (this.activeTurn !== turn || turn.finished) return;
+      const lines = (lineBuffer + chunk).split("\n");
+      lineBuffer = lines.pop() ?? "";
       for (const line of lines) {
         const trimmed = line.trim();
-        if (trimmed) this.parseLine(trimmed);
+        if (trimmed) this.parseLine(turn, trimmed);
       }
     });
 
-    child.stderr!.setEncoding("utf8");
-    child.stderr!.on("data", (chunk: string) => {
-      this.emit("log", chunk);
+    // CLI diagnostics can contain prompts or credentials. Drain without logging.
+    child.stderr!.resume();
+    child.on("error", (err: NodeJS.ErrnoException) => {
+      this.failTurn(turn, err.code === "ENOENT" ? "Codex CLI not found" : "Could not run the Codex CLI");
     });
-
-    child.on("error", (err: Error) => {
-      this.activeProcess = null;
-      this.emit("error", err);
-    });
-
     child.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
-      if (this.lineBuffer.trim()) {
-        this.parseLine(this.lineBuffer.trim());
-        this.lineBuffer = "";
+      cleanup();
+      if (this.activeTurn !== turn) return;
+      if (lineBuffer.trim()) this.parseLine(turn, lineBuffer.trim());
+      if (!turn.finished) {
+        this.failTurn(turn, code === 0 ? "Codex exited before completing the turn" :
+          `Codex exited with code ${code}, signal ${signal}`);
       }
-      this.activeProcess = null;
-      // Clean up temp image files
-      for (const f of tempFiles) {
-        fs.unlink(f, () => {});
-      }
-      if (code !== 0 && signal !== "SIGTERM" && signal !== "SIGKILL") {
-        this.emit("error", new Error(`codex exited with code ${code}, signal ${signal}`));
-      }
+      if (this.activeTurn === turn) this.activeTurn = null;
     });
 
-    // Write prompt to stdin then close it — codex exec reads prompt from stdin
-    const flushed = child.stdin!.write(text, "utf8");
-    if (!flushed) {
-      await new Promise<void>(resolve => child.stdin!.once("drain", resolve));
-    }
-    child.stdin!.end();
+    // A broken pipe can precede the CLI's terminal event or exit status.
+    child.stdin!.on("error", () => {});
+    this.emit("agent_start");
+    if (this.activeTurn === turn) child.stdin!.end(text, "utf8");
+  }
+
+  private cancelTurn(): void {
+    const turn = this.activeTurn;
+    this.activeTurn = null;
+    turn?.child?.kill("SIGTERM");
   }
 
   async abort(): Promise<void> {
-    if (this.activeProcess) {
-      this.activeProcess.kill("SIGTERM");
-      this.activeProcess = null;
-    }
+    this.cancelTurn();
   }
 
   async stop(): Promise<void> {
@@ -195,76 +196,55 @@ export class CodexProvider extends IAgentProvider {
   }
 
   isRunning(): boolean {
-    return this.activeProcess !== null;
+    return this.activeTurn !== null;
   }
 
   override resetSession(): void {
     this.threadId = null;
-    if (this.activeProcess) {
-      this.activeProcess.kill("SIGTERM");
-      this.activeProcess = null;
-    }
-    this.emit("log", "[codex] session reset — next prompt will start a new thread");
+    this.cancelTurn();
+    this.emit("log", "[codex] session reset; next prompt will start a new thread");
   }
 
   private buildArgs(imagePaths: string[] = []): string[] {
-    const imageFlags: string[] = [];
-    for (const p of imagePaths) {
-      imageFlags.push("-i", p);
-    }
-
-    // Codex uses -c reasoning.effort=<low|medium|high> for reasoning control
-    const reasoningFlag = this._effort ? ["-c", `reasoning.effort="${this._effort}"`] : [];
-
-    if (this.threadId) {
-      // Resume existing session — history is restored from disk
-      const args = [
-        "exec", "resume", this.threadId,
-        "--json",
-        "--dangerously-bypass-approvals-and-sandbox",
-        ...reasoningFlag,
-        ...imageFlags,
-        "-", // read prompt from stdin
-      ];
-      if (this._model) args.push("--model", this._model);
-      return args;
-    }
-
-    // First turn — start a new session
     const args = [
       "exec",
+      ...(this.threadId ? ["resume"] : []),
       "--json",
       "--dangerously-bypass-approvals-and-sandbox",
-      ...reasoningFlag,
-      ...imageFlags,
-      "-", // read prompt from stdin
     ];
     if (this._model) args.push("--model", this._model);
+    if (this._effort) args.push("-c", `model_reasoning_effort=${JSON.stringify(this._effort)}`);
+    for (const file of imagePaths) args.push("-i", file);
+
+    // End the image options before passing the session ID or stdin marker.
+    args.push("--", ...(this.threadId ? [this.threadId] : []), "-");
     return args;
   }
 
-  private parseLine(line: string): void {
+  private failTurn(turn: CodexTurn, message: string): void {
+    if (this.activeTurn !== turn || turn.finished) return;
+    turn.finished = true;
+    this.emit("error", new Error(message));
+  }
+
+  private parseLine(turn: CodexTurn, line: string): void {
+    if (this.activeTurn !== turn || turn.finished) return;
     let event: CodexEvent;
     try {
       event = JSON.parse(line) as CodexEvent;
     } catch {
-      this.emit("log", line);
       return;
     }
 
-    switch (event.type) {
+    switch (event?.type) {
       case "thread.started":
+        if (typeof event.thread_id !== "string" || !event.thread_id) break;
         this.threadId = event.thread_id;
-        this.emit("system_init", { sessionId: event.thread_id, model: this._model ?? "codex" });
-        this.emit("log", `[codex] thread=${event.thread_id}`);
-        break;
-
-      case "turn.started":
-        // No-op — agent_start was already emitted before spawning
+        this.emit("system_init", { sessionId: event.thread_id, model: turn.model ?? "codex" });
         break;
 
       case "item.started":
-        if (event.item.type === "command_execution") {
+        if (event.item?.type === "command_execution") {
           const item = event.item as CodexCommandExecutionItem;
           this.emit("tool_call", {
             name: "shell",
@@ -276,13 +256,13 @@ export class CodexProvider extends IAgentProvider {
 
       case "item.completed": {
         const item = event.item;
-        if (item.type === "agent_message") {
+        if (item?.type === "agent_message") {
           const msg = item as CodexAgentMessageItem;
           if (msg.text) {
             this.emit("message_chunk", msg.text);
-            this.emit("message_end");
+            if (this.activeTurn === turn) this.emit("message_end");
           }
-        } else if (item.type === "command_execution") {
+        } else if (item?.type === "command_execution") {
           const cmd = item as CodexCommandExecutionItem;
           this.emit("tool_result", {
             id: cmd.id,
@@ -294,9 +274,10 @@ export class CodexProvider extends IAgentProvider {
       }
 
       case "turn.completed": {
+        turn.finished = true;
         const u = event.usage;
         this.emit("agent_end", {
-          durationMs: Date.now() - this.turnStartTime,
+          durationMs: Date.now() - turn.startedAt,
           usage: u ? {
             input: u.input_tokens,
             output: u.output_tokens,
@@ -307,12 +288,13 @@ export class CodexProvider extends IAgentProvider {
         break;
       }
 
-      case "error":
-        this.emit("error", new Error(event.message));
+      case "turn.failed":
+        this.failTurn(turn, "Codex turn failed");
         break;
 
       default:
-        this.emit("log", `[codex] unknown event type: ${(event as { type: string }).type}`);
+        // Non-terminal events such as retry errors do not end the turn.
+        break;
     }
   }
 }

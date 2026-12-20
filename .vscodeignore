@@ -1,5 +1,12 @@
 .gsd/
 .bg-shell/
+.claude/
+.mcp.json
+.dropboxignore
+.gsd-id
+.git
+Rokketek Logo.png
+dist/meta-*.json
 .tmp_vsix_check/
 .gitignore
 src/

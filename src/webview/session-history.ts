@@ -6,6 +6,7 @@ import type { SessionListItem } from "../shared/types";
 import { escapeHtml } from "./helpers";
 import { createFocusTrap, saveFocus, restoreFocus } from "./a11y";
 import { debounce } from "./perf-utils";
+import { state } from "./state";
 
 // ============================================================
 // Module state
@@ -14,6 +15,7 @@ import { debounce } from "./perf-utils";
 let visible = false;
 let sessions: SessionListItem[] = [];
 let currentSessionId: string | null = null;
+let switchingSessionId: string | null = null;
 let loading = false;
 let searchText = "";
 let highlightIndex = -1;
@@ -60,6 +62,7 @@ export function show(): void {
 
 export function hide(): void {
   visible = false;
+  switchingSessionId = null;
   searchText = "";
   highlightIndex = -1;
   renamingSessionId = null;
@@ -75,6 +78,12 @@ export function hide(): void {
 
 export function setCurrentSessionId(id: string | null): void {
   currentSessionId = id;
+}
+
+export function clearSwitching(): void {
+  if (switchingSessionId === null) return;
+  switchingSessionId = null;
+  panelEl.querySelector(".gsd-session-history-item.switching")?.classList.remove("switching");
 }
 
 /**
@@ -93,6 +102,7 @@ export function updateSessions(items: SessionListItem[]): void {
  * Called when the session list fails to load.
  */
 export function showError(message: string): void {
+  clearSwitching();
   loading = false;
   if (visible) {
     panelEl.classList.remove('gsd-hidden');
@@ -138,11 +148,7 @@ export function handleKeyDown(e: KeyboardEvent): boolean {
       if (highlightIndex >= 0 && highlightIndex < filtered.length) {
         e.preventDefault();
         const s = filtered[highlightIndex];
-        if (s.id === currentSessionId) {
-          hide();
-        } else {
-          selectSession(s.path, s.id);
-        }
+        selectSession(s.path, s.id);
         return true;
       }
       return false;
@@ -176,11 +182,19 @@ function getFilteredSessions(): SessionListItem[] {
 // ============================================================
 
 function selectSession(sessionPath: string, sessionId: string): void {
+  if (state.restoreActive || switchingSessionId !== null) return;
+  // A failed restore can display the saved transcript without a usable agent session.
+  const canRetryRestore = state.promptBlock === "restore" && state.restoreActive === false;
+  if (sessionId === currentSessionId && !canRetryRestore) {
+    hide();
+    return;
+  }
   if (hasDraft()) {
     const confirmed = confirm('You have an unsent draft. Switch sessions and discard it?');
     if (!confirmed) return;
   }
   // Mark switching state
+  switchingSessionId = sessionId;
   const item = panelEl.querySelector(`[data-session-id="${escapeAttr(sessionId)}"]`);
   item?.classList.add("switching");
   vscode.postMessage({ type: "switch_session", path: sessionPath });
@@ -293,14 +307,6 @@ function render(): void {
       highlightIndex = 0;
       renderList();
     }, 150));
-
-    // Keyboard navigation from search input
-    searchInput.addEventListener("keydown", (e: KeyboardEvent) => {
-      if (handleKeyDown(e)) {
-        // Event was consumed — don't propagate
-        return;
-      }
-    });
   }
 
   renderList();
@@ -337,6 +343,7 @@ function renderList(): void {
       "gsd-session-history-item",
       isCurrent ? "current" : "",
       isHighlighted ? "highlighted" : "",
+      s.id === switchingSessionId ? "switching" : "",
     ].filter(Boolean).join(" ");
 
     parts.push(`<div class="${classes}"
@@ -382,12 +389,6 @@ function renderList(): void {
 
       const sessionPath = (el as HTMLElement).dataset.sessionPath!;
       const sessionId = (el as HTMLElement).dataset.sessionId!;
-
-      if (sessionId === currentSessionId) {
-        hide();
-        return;
-      }
-
       selectSession(sessionPath, sessionId);
     });
   });
@@ -506,6 +507,7 @@ export interface SessionHistoryDeps {
 
 export function init(deps: SessionHistoryDeps): void {
   panelEl = deps.panelEl;
+  switchingSessionId = null;
   vscode = deps.vscode;
   _onSessionSwitched = deps._onSessionSwitched;
   onNewConversation = deps.onNewConversation;

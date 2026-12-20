@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, vi, type Mock } from "vitest";
 
 import {
   init as initUI,
@@ -35,7 +35,7 @@ vi.mock("../helpers", () => ({
 
 let uiDeps: UIUpdatesDeps;
 let dashDeps: DashboardDeps;
-let mockVscode: { postMessage: ReturnType<typeof vi.fn> };
+let mockVscode: { postMessage: Mock<(msg: unknown) => void> };
 
 function createUIDeps(): UIUpdatesDeps {
   mockVscode = { postMessage: vi.fn() };

@@ -61,6 +61,19 @@ describe("thinking-picker", () => {
     document.body.innerHTML = "";
   });
 
+  it("offers only the selected model's effort levels and the CLI default", () => {
+    const model = { id: "gpt-6.3-astra", name: "Astra", provider: "OpenAI", reasoning: true,
+      effortLevels: ["low", "xhigh", "max", "ultra", "persistent"] as const };
+    state.model = model;
+    state.availableModels = [model];
+    show();
+    expect(Array.from(deps.pickerEl.querySelectorAll<HTMLElement>("[data-level]"), el => el.dataset.level))
+      .toEqual(["off", ...model.effortLevels]);
+    expect(deps.pickerEl.textContent).toContain("Default");
+    deps.pickerEl.querySelector<HTMLElement>('[data-level="persistent"]')!.click();
+    expect(deps.vscode.postMessage).toHaveBeenCalledWith({ type: "set_thinking_level", level: "persistent" });
+  });
+
   it("isVisible returns false initially", () => {
     expect(isVisible()).toBe(false);
   });
@@ -99,27 +112,20 @@ describe("thinking-picker", () => {
     expect(isVisible()).toBe(false);
   });
 
-  it("renders all standard thinking levels (excluding xhigh for non-Opus 4.6)", () => {
+  it("uses conservative levels for old catalogs", () => {
     show();
-
-    expect(deps.pickerEl.innerHTML).toContain("Effort");
-    expect(deps.pickerEl.innerHTML).toContain("Off");
-    expect(deps.pickerEl.innerHTML).toContain("Minimal");
-    expect(deps.pickerEl.innerHTML).toContain("Low");
-    expect(deps.pickerEl.innerHTML).toContain("Medium");
-    expect(deps.pickerEl.innerHTML).toContain("High");
-    // xhigh should NOT be shown for non-Opus 4.6
-    expect(deps.pickerEl.innerHTML).not.toContain("Max");
+    expect(deps.pickerEl.textContent).toContain("Default");
+    expect(deps.pickerEl.textContent).not.toContain("Minimal");
+    expect(deps.pickerEl.textContent).toContain("Low");
+    expect(deps.pickerEl.textContent).toContain("Medium");
+    expect(deps.pickerEl.textContent).toContain("High");
+    expect(deps.pickerEl.textContent).not.toContain("Max");
   });
 
-  it("renders xhigh option for Opus 4.6 models", () => {
-    (state as any).model = { id: "claude-opus-4.6", name: "Opus 4.6", provider: "anthropic" };
-    (state as any).availableModels = [
-      { id: "claude-opus-4.6", name: "Opus 4.6", provider: "anthropic", reasoning: true },
-    ];
-
+  it("shows Max when Claude Code advertises it", () => {
+    state.availableModels[0].effortLevels = ["high", "max"];
     show();
-    expect(deps.pickerEl.innerHTML).toContain("Max");
+    expect(deps.pickerEl.textContent).toContain("Max");
   });
 
   it("clicking a level sends set_thinking_level message", () => {

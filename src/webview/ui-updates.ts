@@ -9,7 +9,7 @@ import {
   formatTokens,
   formatContextUsage,
 } from "./helpers";
-import { state } from "./state";
+import { canStopTurn, state } from "./state";
 import * as dashboard from "./dashboard";
 
 // ============================================================
@@ -83,8 +83,8 @@ export function updateHeaderUI(): void {
     modelBadge.title = `${state.model.provider} / ${state.model.id}`;
     modelBadge.classList.remove('gsd-hidden');
   } else if (state.processStatus === 'running') {
-    modelBadge.textContent = 'Loading...';
-    modelBadge.title = 'Loading model...';
+    modelBadge.textContent = 'Select model';
+    modelBadge.title = 'Select model';
     modelBadge.classList.remove('gsd-hidden');
   } else {
     modelBadge.classList.add('gsd-hidden');
@@ -104,7 +104,7 @@ export function updateHeaderUI(): void {
     thinkingBadge.classList.remove('gsd-hidden');
     thinkingBadge.classList.add("disabled");
   } else {
-    const thinkingLabel = state.thinkingLevel && state.thinkingLevel !== "off" ? state.thinkingLevel : "off";
+    const thinkingLabel = state.thinkingLevel && state.thinkingLevel !== "off" ? state.thinkingLevel : "default";
     thinkingBadge.textContent = `🧠 ${thinkingLabel}`;
     thinkingBadge.title = "Click to select effort level";
     thinkingBadge.classList.remove('gsd-hidden');
@@ -181,27 +181,28 @@ export function updateFooterUI(): void {
 let cachedLogo: Element | null | undefined;
 
 export function updateInputUI(): void {
+  const canStop = canStopTurn();
   // Toggle rocket glow based on streaming state
   if (cachedLogo === undefined) {
     cachedLogo = document.querySelector(".gsd-logo");
   }
   if (cachedLogo) {
-    cachedLogo.classList.toggle("working", state.isStreaming || state.isPending);
+    cachedLogo.classList.toggle("working", canStop || state.isPending);
   }
 
-  if (state.isCompacting) {
-    sendIcon.textContent = "⟳";
+  if (state.isCompacting && !state.restoreActive) {
+    sendIcon.textContent = "\u27f3";
     sendBtn.classList.add("gsd-stop-btn");
     sendBtn.title = "Compacting context…";
     (sendBtn as HTMLButtonElement).disabled = true;
     promptInput.placeholder = "Compacting context — please wait…";
     promptInput.disabled = true;
     inputHint.textContent = "Context window is being compacted";
-  } else if (state.isStreaming || state.isPending) {
+  } else if (canStop || state.isPending) {
     (sendBtn as HTMLButtonElement).disabled = false;
     promptInput.disabled = false;
     sendBtn.classList.add("gsd-stop-btn");
-    if (state.isStreaming) {
+    if (canStop) {
       sendIcon.textContent = "■";
       sendBtn.title = "Stop (Esc)";
       sendBtn.classList.remove("gsd-pending-btn");
@@ -210,9 +211,8 @@ export function updateInputUI(): void {
       sendBtn.title = "Waiting for response…";
       sendBtn.classList.add("gsd-pending-btn");
     }
-    promptInput.placeholder = state.isStreaming
-      ? "Interrupt or steer GSD..."
-      : "Waiting for response…";
+    promptInput.placeholder = state.restoreActive ? "Restoring conversation..."
+      : state.isStreaming ? "Interrupt or steer GSD..." : "Waiting for response\u2026";
   } else {
     (sendBtn as HTMLButtonElement).disabled = false;
     promptInput.disabled = false;
@@ -224,7 +224,16 @@ export function updateInputUI(): void {
   }
 
   const sendKey = state.useCtrlEnterToSend ? "Ctrl+Enter" : "Enter";
-  if (!state.isCompacting) {
+  inputHint.classList.toggle("gsd-input-hint--blocked", !!(state.promptBlock || state.restoreActive));
+  if (state.restoreActive) {
+    inputHint.textContent = "Restoring conversation. Esc to stop.";
+  } else if (state.promptBlock === "model") {
+    inputHint.textContent = "Choose a model before sending your draft.";
+  } else if (state.promptBlock === "restore") {
+    inputHint.textContent = state.restoreActive === false
+      ? "Restore did not finish. Retry from History or start a new conversation."
+      : "Waiting for restore. If it stopped, retry from History or start a new conversation.";
+  } else if (!state.isCompacting) {
     if (state.isStreaming || state.isPending) {
       inputHint.textContent = state.isStreaming
         ? `${sendKey} to steer • Esc to stop`

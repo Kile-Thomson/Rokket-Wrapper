@@ -39,7 +39,7 @@ export abstract class IAgentProvider extends EventEmitter {
   get model(): string | null { return null; }
   set model(_value: string | null) { /* no-op unless overridden */ }
 
-  /** Optional reasoning effort level — Claude Code specific; no-op on other providers. */
+  /** Null leaves the effort choice to the CLI. */
   get effort(): string | null { return null; }
   set effort(_value: string | null) { /* no-op unless overridden */ }
 }

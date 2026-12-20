@@ -90,6 +90,10 @@ export function handleMessageStart(_msg: Msg<'message_start'>): void {
   setLastMessageUsage(null);
 }
 
+function isStreamBlock(block: unknown): block is Record<string, unknown> {
+  return typeof block === "object" && block !== null;
+}
+
 export function handleMessageUpdate(msg: Msg<'message_update'>): void {
   confirmBackendActive();
   if (!state.currentTurn) return;
@@ -115,7 +119,8 @@ export function handleMessageUpdate(msg: Msg<'message_update'>): void {
     const idx = delta.contentIndex;
     if (Array.isArray(content) && typeof idx === "number" && idx >= 0 && idx < content.length) {
       const block = content[idx];
-      if (block && block.type === "serverToolUse") {
+      if (isStreamBlock(block) && block.type === "serverToolUse" &&
+          typeof block.id === "string" && typeof block.name === "string") {
         renderer.appendServerToolSegment(block.id, block.name, block.input);
       }
     }
@@ -125,7 +130,7 @@ export function handleMessageUpdate(msg: Msg<'message_update'>): void {
     const idx = delta.contentIndex;
     if (Array.isArray(content) && typeof idx === "number" && idx >= 0 && idx < content.length) {
       const block = content[idx];
-      if (block && block.type === "webSearchResult") {
+      if (isStreamBlock(block) && block.type === "webSearchResult" && typeof block.toolUseId === "string") {
         renderer.completeServerToolSegment(block.toolUseId, block.content);
       }
     }
@@ -133,17 +138,18 @@ export function handleMessageUpdate(msg: Msg<'message_update'>): void {
     const partial = delta.partial;
     const content = partial?.content;
     const idx = delta.contentIndex;
-    let block: Record<string, unknown> | null = null;
+    let candidate: unknown;
     if (Array.isArray(content) && typeof idx === "number" && idx >= 0 && idx < content.length) {
-      block = content[idx] as Record<string, unknown>;
+      candidate = content[idx];
     }
-    if (!block && delta.toolCall) {
-      block = delta.toolCall as Record<string, unknown>;
+    if (!candidate && delta.toolCall) {
+      candidate = delta.toolCall;
     }
+    const block = isStreamBlock(candidate) ? candidate : null;
     console.debug(`[gsd:parallel] toolcall_start: block=${block?.name || 'null'} id=${block?.id || 'null'} type=${block?.type || 'null'}`);
     if (block) {
       const isToolBlock = block.type === "toolCall" || block.type === "tool_use" || block.type === "tool-use";
-      if (isToolBlock && block.id && block.name) {
+      if (isToolBlock && typeof block.id === "string" && block.id && typeof block.name === "string" && block.name) {
         const turn = state.currentTurn;
         if (!turn) return;
         if (!turn.toolCalls.has(block.id)) {

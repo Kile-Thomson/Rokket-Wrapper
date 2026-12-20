@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi, type Mock } from "vitest";
 
 import { state } from "../../state";
 
@@ -95,6 +95,8 @@ vi.mock("../../a11y", () => ({
 }));
 
 import { init } from "../../message-handler";
+import { initHandlerDeps, type HandlerDeps } from "../handler-state";
+import { handleMessageUpdate, handleTurnStart } from "../streaming-handlers";
 import * as renderer from "../../renderer";
 import * as uiDialogs from "../../ui-dialogs";
 import { announceToScreenReader } from "../../a11y";
@@ -106,15 +108,15 @@ import { announceToScreenReader } from "../../a11y";
 let messagesContainer: HTMLElement;
 let welcomeScreen: HTMLElement;
 let promptInput: HTMLTextAreaElement;
-let mockVscode: { postMessage: ReturnType<typeof vi.fn> };
-let mockUpdateAllUI: ReturnType<typeof vi.fn>;
-let mockUpdateHeaderUI: ReturnType<typeof vi.fn>;
-let mockUpdateFooterUI: ReturnType<typeof vi.fn>;
-let mockUpdateInputUI: ReturnType<typeof vi.fn>;
-let mockUpdateOverlayIndicators: ReturnType<typeof vi.fn>;
-let mockUpdateWorkflowBadge: ReturnType<typeof vi.fn>;
-let mockHandleModelRouted: ReturnType<typeof vi.fn>;
-let mockAutoResize: ReturnType<typeof vi.fn>;
+let mockVscode: { postMessage: Mock<(msg: unknown) => void> };
+let mockUpdateAllUI: Mock<() => void>;
+let mockUpdateHeaderUI: Mock<() => void>;
+let mockUpdateFooterUI: Mock<() => void>;
+let mockUpdateInputUI: Mock<() => void>;
+let mockUpdateOverlayIndicators: Mock<() => void>;
+let mockUpdateWorkflowBadge: Mock<HandlerDeps["updateWorkflowBadge"]>;
+let mockHandleModelRouted: Mock<HandlerDeps["handleModelRouted"]>;
+let mockAutoResize: Mock<() => void>;
 
 function resetState(): void {
   state.entries = [];
@@ -165,7 +167,7 @@ describe("streaming-handlers", () => {
     resetState();
     vi.clearAllMocks();
 
-    init({
+    const deps = {
       vscode: mockVscode,
       messagesContainer,
       welcomeScreen,
@@ -178,7 +180,9 @@ describe("streaming-handlers", () => {
       updateWorkflowBadge: mockUpdateWorkflowBadge,
       handleModelRouted: mockHandleModelRouted,
       autoResize: mockAutoResize,
-    });
+    };
+    init(deps);
+    initHandlerDeps(deps);
   });
 
   afterEach(() => {
@@ -594,6 +598,53 @@ describe("streaming-handlers", () => {
   // ============================================================
   // message_update deltas
   // ============================================================
+
+  describe("streamed tool blocks", () => {
+    beforeEach(() => {
+      handleTurnStart({ type: "turn_start" });
+    });
+
+    it.each([
+      ["server_tool_use", { type: "serverToolUse", id: 17, name: "search" }],
+      ["web_search_result", { type: "webSearchResult", toolUseId: 17, content: [] }],
+      ["toolcall_start", { type: "toolCall", id: "tool-1", name: 17 }],
+    ])("ignores a malformed %s block", (type, block) => {
+      handleMessageUpdate({
+        type: "message_update",
+        message: { role: "assistant", content: [] },
+        assistantMessageEvent: { type, contentIndex: 0, partial: { content: [block] } },
+      });
+
+      expect(renderer.appendServerToolSegment).not.toHaveBeenCalled();
+      expect(renderer.completeServerToolSegment).not.toHaveBeenCalled();
+      expect(renderer.appendToolSegmentElement).not.toHaveBeenCalled();
+    });
+
+    it("renders a server tool and its search result in order", () => {
+      const input = { query: "weather" };
+      const results = [{ title: "Forecast" }];
+      handleMessageUpdate({
+        type: "message_update",
+        message: { role: "assistant", content: [] },
+        assistantMessageEvent: {
+          type: "server_tool_use", contentIndex: 0,
+          partial: { content: [{ type: "serverToolUse", id: "search-1", name: "search", input }] },
+        },
+      });
+      handleMessageUpdate({
+        type: "message_update",
+        message: { role: "assistant", content: [] },
+        assistantMessageEvent: {
+          type: "web_search_result", contentIndex: 0,
+          partial: { content: [{ type: "webSearchResult", toolUseId: "search-1", content: results }] },
+        },
+      });
+
+      expect(renderer.appendServerToolSegment).toHaveBeenCalledWith("search-1", "search", input);
+      expect(renderer.completeServerToolSegment).toHaveBeenCalledWith("search-1", results);
+      expect(renderer.appendServerToolSegment).toHaveBeenCalledBefore(vi.mocked(renderer.completeServerToolSegment));
+    });
+  });
 
   describe("message_update deltas", () => {
     it("appends text via text_delta", () => {

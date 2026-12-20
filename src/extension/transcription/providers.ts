@@ -71,7 +71,7 @@ async function transcribeAzure(apiKey: string, region: string, audioBuffer: Buff
       "Content-Type": "audio/wav; codecs=audio/pcm; samplerate=16000",
       Accept: "application/json",
     },
-    body: audioBuffer,
+    body: new Uint8Array(audioBuffer),
   });
 
   const body = await response.text();

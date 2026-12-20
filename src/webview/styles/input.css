@@ -389,6 +389,11 @@
   transform: none;
 }
 
+.gsd-input-hint.gsd-input-hint--blocked {
+  color: var(--gsd-color-text);
+  opacity: 1;
+}
+
 .gsd-input-hint {
   margin-top: 3px;
   text-align: right;

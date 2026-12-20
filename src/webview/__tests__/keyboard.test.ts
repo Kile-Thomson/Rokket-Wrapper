@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, vi, type Mock } from "vitest";
 
 import { init, handleNewConversation, dismissChangelog, setChangelogHandlers } from "../keyboard";
 import { state } from "../state";
@@ -32,6 +32,7 @@ vi.mock("../thinking-picker", () => ({
 vi.mock("../session-history", () => ({
   isVisible: vi.fn(() => false),
   hide: vi.fn(),
+  setCurrentSessionId: vi.fn(),
   handleKeyDown: vi.fn(() => false),
 }));
 
@@ -54,10 +55,10 @@ vi.mock("../renderer", () => ({
 // ============================================================
 
 let deps: KeyboardDeps;
-let mockVscode: { postMessage: ReturnType<typeof vi.fn> };
-let mockSendMessage: ReturnType<typeof vi.fn>;
-let mockUpdateAllUI: ReturnType<typeof vi.fn>;
-let mockAutoResize: ReturnType<typeof vi.fn>;
+let mockVscode: { postMessage: Mock<(msg: unknown) => void> };
+let mockSendMessage: Mock<() => void>;
+let mockUpdateAllUI: Mock<() => void>;
+let mockAutoResize: Mock<() => void>;
 
 function createDeps(): KeyboardDeps {
   mockVscode = { postMessage: vi.fn() };
@@ -226,7 +227,7 @@ describe("keyboard", () => {
   describe("new conversation button", () => {
     it("triggers handleNewConversation on click", () => {
       deps.newConvoBtn.click();
-      expect(mockVscode.postMessage).toHaveBeenCalledWith({ type: "new_conversation" });
+      expect(mockVscode.postMessage).toHaveBeenCalledWith({ type: "new_conversation", costEpoch: expect.any(String) });
     });
   });
 
@@ -242,7 +243,7 @@ describe("keyboard", () => {
 
       handleNewConversation();
 
-      expect(mockVscode.postMessage).toHaveBeenCalledWith({ type: "new_conversation" });
+      expect(mockVscode.postMessage).toHaveBeenCalledWith({ type: "new_conversation", costEpoch: expect.any(String) });
       expect(state.entries).toEqual([]);
       expect(state.currentTurn).toBeNull();
       expect(state.sessionStats).toEqual({});

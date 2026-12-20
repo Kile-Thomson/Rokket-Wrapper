@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { TelegramBridge } from "./bridge";
-import type { TelegramApi, TelegramUpdate } from "./api";
+import type { TelegramApi, TelegramMessage, TelegramUpdate } from "./api";
 import type { TopicManager, TopicManagerLogger } from "./topicManager";
 import type { BridgeClient, BridgeSessionState } from "./bridge";
+import { PollerCoordinator } from "./poller-coordinator";
 import * as fs from "fs";
 
 vi.mock("fs", () => {
@@ -32,6 +33,7 @@ function createMockApi(updates: TelegramUpdate[] = []): TelegramApi {
     answerCallbackQuery: vi.fn().mockResolvedValue(undefined),
     getFile: vi.fn().mockResolvedValue({ file_id: "fid", file_unique_id: "u", file_path: "photos/file_0.jpg" }),
     downloadFile: vi.fn().mockResolvedValue({ base64: "aW1hZ2VkYXRh", mimeType: "image/jpeg" }),
+    downloadFileBuffer: vi.fn().mockResolvedValue(Buffer.from("offline audio")),
   } as unknown as TelegramApi;
 }
 
@@ -87,6 +89,7 @@ describe("TelegramBridge", () => {
 
   afterEach(() => {
     bridge?.stopPolling();
+    bridge?.clearStreamingState();
     vi.useRealTimers();
   });
 
@@ -95,6 +98,7 @@ describe("TelegramBridge", () => {
     topicToSession = new Map<number, string>(),
     sessionToTopic = new Map<string, number>(),
     sessionMap = new Map<string, BridgeSessionState>(),
+    transcribeVoice?: (audio: Buffer) => Promise<string>,
   ) {
     api = createMockApi(updates);
     topicManager = createMockTopicManager(topicToSession, sessionToTopic);
@@ -107,6 +111,7 @@ describe("TelegramBridge", () => {
       logger,
       BOT_TOKEN,
       CHAT_ID,
+      transcribeVoice,
     );
     // Inbound fixtures use sender id 99; set it as the owner so the owner gate
     // passes and tests exercise the routing paths. Gate-specific tests below
@@ -140,6 +145,251 @@ describe("TelegramBridge", () => {
       bridge.stopPolling();
       await vi.advanceTimersByTimeAsync(5000);
       expect(api.getUpdates).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("full disposal", () => {
+    function linkedUpdate(message: Partial<TelegramMessage>): TelegramUpdate {
+      return { update_id: 1, message: {
+        message_id: 1, message_thread_id: 200, chat: { id: CHAT_ID, type: "supergroup" },
+        from: { id: 99, is_bot: false, first_name: "User" }, ...message,
+      } };
+    }
+
+    it.each(["finishes normally", "resolves during shutdown", "rejects during shutdown"])("handles voice transcription that %s", async outcome => {
+      let finish!: (text: string) => void;
+      let fail!: (error: Error) => void;
+      const transcript = new Promise<string>((resolve, reject) => { finish = resolve; fail = reject; });
+      const transcribe = vi.fn(() => transcript);
+      const client = createMockClient();
+      setup([], new Map([[200, "s1"]]), new Map(), new Map([["s1", { client, isStreaming: false }]]), transcribe);
+      const delivery = bridge._testInjectUpdates([linkedUpdate({ voice: { file_id: "voice", file_unique_id: "v", duration: 1 } })]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(transcribe).toHaveBeenCalledWith(Buffer.from("offline audio"));
+      expect(api.sendMessage).toHaveBeenCalledTimes(1);
+      if (outcome !== "finishes normally") bridge.dispose();
+      if (outcome === "rejects during shutdown") fail(new Error("offline transcription failure"));
+      else finish("Voice transcript");
+      await delivery;
+      if (outcome === "finishes normally") {
+        expect(client.prompt).toHaveBeenCalledExactlyOnceWith("Voice transcript", undefined);
+        expect(api.editMessageText).toHaveBeenCalledTimes(1);
+        expect(api.sendChatAction).toHaveBeenCalledTimes(1);
+      } else {
+        expect.soft(client.prompt).not.toHaveBeenCalled();
+        expect.soft(api.editMessageText).not.toHaveBeenCalled();
+        expect.soft(api.sendChatAction).not.toHaveBeenCalled();
+      }
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("cancels queued delivery timers without waiting for a client or restore", async () => {
+      let finishRestore!: (ok: boolean) => void;
+      const restoreReady = new Promise<boolean>(resolve => { finishRestore = resolve; });
+      const client = createMockClient();
+      setup([], new Map([[200, "s1"], [201, "s2"]]), new Map(), new Map<string, BridgeSessionState>([
+        ["s1", { client: null, isStreaming: false }],
+        ["s2", { client, isStreaming: false, restoreReady }],
+      ]));
+      const delivery = bridge._testInjectUpdates([linkedUpdate({ text: "Wait for client" }),
+        linkedUpdate({ text: "Wait for restore", message_thread_id: 201 })]);
+      expect(vi.getTimerCount()).toBe(2);
+      bridge.dispose();
+      await vi.advanceTimersByTimeAsync(0);
+      expect.soft(vi.getTimerCount()).toBe(0);
+      finishRestore(true);
+      await vi.runAllTimersAsync();
+      await delivery;
+      expect(client.prompt).not.toHaveBeenCalled();
+      expect(api.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it("ignores a restart button whose acknowledgement completes after disposal", async () => {
+      setup([], new Map([[200, "s1"]]));
+      const restart = vi.fn().mockResolvedValue(true);
+      bridge.setOnRestartRequest(restart);
+      let ack!: (value: boolean) => void;
+      vi.mocked(api.answerCallbackQuery).mockReturnValueOnce(new Promise(resolve => { ack = resolve; }));
+      const delivery = bridge._testInjectUpdates([{ update_id: 1, callback_query: {
+        id: "restart", data: "restart:s1", from: { id: 99, is_bot: false, first_name: "User" },
+        message: linkedUpdate({}).message,
+      } }]);
+      expect(api.answerCallbackQuery).toHaveBeenCalledTimes(1);
+      bridge.dispose();
+      ack(true);
+      await delivery;
+      expect.soft(restart).not.toHaveBeenCalled();
+      expect.soft(api.sendMessage).not.toHaveBeenCalled();
+      expect(api.editMessageText).not.toHaveBeenCalled();
+    });
+
+    it("does not launch when its status send completes after disposal", async () => {
+      setup();
+      const launch = vi.fn().mockResolvedValue(undefined);
+      bridge.setOnLaunchRequest(launch);
+      const status = deferMessage();
+      vi.mocked(api.sendMessage).mockReturnValueOnce(status.promise);
+      const delivery = bridge._testInjectUpdates([linkedUpdate({ text: "/launch project", message_thread_id: undefined })]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(api.sendMessage).toHaveBeenCalledTimes(1);
+      bridge.dispose();
+      status.resolve({ message_id: 1, chat: { id: CHAT_ID, type: "supergroup" } });
+      await delivery;
+      expect.soft(launch).not.toHaveBeenCalled();
+      expect(api.sendMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it("clears a tool timer and drops a deferred edit when its status arrives after disposal", async () => {
+      setup([], new Map(), new Map([["s1", 200]]));
+      const status = deferMessage();
+      vi.mocked(api.sendMessage).mockReturnValueOnce(status.promise);
+      bridge.handleToolStart("s1", "tool", "Read", {});
+      bridge.handleToolEnd("tool", false);
+      expect(api.sendMessage).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(1);
+      bridge.dispose();
+      expect.soft(vi.getTimerCount()).toBe(0);
+      status.resolve({ message_id: 1, chat: { id: CHAT_ID, type: "supergroup" } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(api.editMessageText).not.toHaveBeenCalled();
+    });
+
+    it("allows ordinary stop and restart with a fresh coordinator but never restarts after disposal", async () => {
+      setup([], new Map([[200, "s1"]]));
+      const client = createMockClient();
+      sessions.set("s1", { client, isStreaming: false });
+      const start = vi.spyOn(PollerCoordinator.prototype, "start").mockResolvedValue(undefined);
+      const receive = vi.spyOn(PollerCoordinator.prototype, "setOnUpdates");
+      try {
+        bridge.startPolling();
+        bridge.stopPolling();
+        bridge.startPolling();
+        expect(start).toHaveBeenCalledTimes(2);
+        expect(start.mock.instances[0]).not.toBe(start.mock.instances[1]);
+        receive.mock.calls[1][0]([linkedUpdate({ text: "After ordinary restart" })]);
+        await bridge.waitForAllDeliveries();
+        expect(client.prompt).toHaveBeenCalledExactlyOnceWith("After ordinary restart", undefined);
+        bridge.dispose();
+        receive.mock.calls[1][0]([linkedUpdate({ text: "After full disposal" })]);
+        bridge.startPolling();
+        await bridge.waitForAllDeliveries();
+        expect(client.prompt).toHaveBeenCalledTimes(1);
+        expect(start).toHaveBeenCalledTimes(2);
+      } finally {
+        start.mockRestore();
+        receive.mockRestore();
+      }
+    });
+  });
+
+  describe("queued conversation restores", () => {
+    function queueDuringRestore() {
+      let finishRestore!: (restored: boolean) => void;
+      const restoreReady = new Promise<boolean>(resolve => { finishRestore = resolve; });
+      const client = createMockClient();
+      const conversation = Symbol();
+      setup([], new Map([[200, "s1"]]), new Map(), new Map([["s1", { client, conversation, isStreaming: false, restoreReady }]]));
+      const delivery = bridge._testInjectUpdates(["first", "second"].map((text, i) => ({
+        update_id: i + 1,
+        message: {
+          message_id: i + 1,
+          from: { id: 99, is_bot: false, first_name: "User" },
+          chat: { id: CHAT_ID, type: "supergroup" },
+          text,
+          message_thread_id: 200,
+        },
+      })));
+      return { client, conversation, delivery, finishRestore };
+    }
+
+    it("delivers the second message when restore beat the deadline but the first delivery did not", async () => {
+      const { client, conversation, delivery, finishRestore } = queueDuringRestore();
+      const prompt = vi.mocked(client.prompt);
+      prompt.mockImplementationOnce(() => new Promise<void>(resolve => { setTimeout(resolve, 2_000); }));
+
+      await vi.advanceTimersByTimeAsync(119_000);
+      expect(prompt).not.toHaveBeenCalled();
+      sessions.set("s1", { client, conversation, isStreaming: false });
+      finishRestore(true);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(prompt.mock.calls).toEqual([["first", undefined]]);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await delivery;
+
+      expect(prompt.mock.calls).toEqual([["first", undefined], ["second", undefined]]);
+      expect(api.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it.each(["success", "cancel", "wait timeout", "replacement"] as const)("keeps a restored Telegram turn until %s", async outcome => {
+      const { client, conversation, delivery, finishRestore } = queueDuringRestore();
+      const restored = { client, conversation, isStreaming: false };
+      vi.mocked(client.prompt).mockImplementationOnce(() => {
+        restored.isStreaming = true;
+        return new Promise<void>(resolve => { setTimeout(resolve, 2_000); });
+      });
+
+      await vi.advanceTimersByTimeAsync(119_000);
+      sessions.set("s1", restored);
+      finishRestore(true);
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(client.prompt).toHaveBeenCalledExactlyOnceWith("first", undefined);
+      expect(client.abort).not.toHaveBeenCalled();
+
+      const replacement = createMockClient();
+      if (outcome === "replacement") {
+        sessions.set("s1", { client: replacement, conversation: Symbol(), isStreaming: false });
+        bridge.clearStreamingState("s1");
+      } else if (outcome === "wait timeout") {
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(api.sendMessage).toHaveBeenCalledExactlyOnceWith(
+          CHAT_ID, expect.stringContaining("reply is still running"), { message_thread_id: 200 },
+        );
+      } else {
+        restored.isStreaming = false;
+        if (outcome === "success") bridge.handleAgentEnd("s1");
+        else bridge.clearStreamingState("s1");
+      }
+      await delivery;
+      expect(client.abort).not.toHaveBeenCalled();
+      expect(replacement.prompt).not.toHaveBeenCalled();
+      if (outcome === "success" || outcome === "cancel") {
+        expect(vi.mocked(client.prompt).mock.calls).toEqual([["first", undefined], ["second", undefined]]);
+      } else {
+        expect(client.prompt).toHaveBeenCalledTimes(1);
+      }
+    });
+
+    it("rejects both queued messages after the restore deadline even if the restore later succeeds", async () => {
+      const { client, conversation, delivery, finishRestore } = queueDuringRestore();
+      await vi.advanceTimersByTimeAsync(119_999);
+      expect(api.sendMessage).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await delivery;
+
+      expect(api.sendMessage).toHaveBeenCalledTimes(2);
+      expect(api.sendMessage).toHaveBeenNthCalledWith(1, CHAT_ID, expect.stringContaining("still being restored"), { message_thread_id: 200 });
+      expect(api.sendMessage).toHaveBeenNthCalledWith(2, CHAT_ID, expect.stringContaining("still being restored"), { message_thread_id: 200 });
+      sessions.set("s1", { client, conversation, isStreaming: false });
+      finishRestore(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.prompt).not.toHaveBeenCalled();
+    });
+
+    it.each(["failed", "changed"] as const)("drops both queued messages when the restore %s", async outcome => {
+      const { client, delivery, finishRestore } = queueDuringRestore();
+      await vi.advanceTimersByTimeAsync(0);
+      const replacement = createMockClient();
+      if (outcome === "changed") sessions.set("s1", { client: replacement, conversation: Symbol(), isStreaming: false });
+      finishRestore(outcome === "changed");
+      await delivery;
+
+      expect(client.prompt).not.toHaveBeenCalled();
+      expect(replacement.prompt).not.toHaveBeenCalled();
+      const reason = outcome === "changed" ? "the conversation changed" : "the conversation restore did not finish";
+      expect(vi.mocked(api.sendMessage).mock.calls).toEqual([
+        [CHAT_ID, expect.stringContaining(reason), { message_thread_id: 200 }],
+        [CHAT_ID, expect.stringContaining(reason), { message_thread_id: 200 }],
+      ]);
     });
   });
 
@@ -356,7 +606,7 @@ describe("TelegramBridge", () => {
       bridge.setGeneralSession("s1");
       bridge.setOnRestartRequest(onRestart);
 
-      // Tap the restart button outside any active delivery (activeResponseThread is empty).
+      // Tap the restart button when no Telegram turn is active.
       await bridge._testInjectUpdates([{
         update_id: 1,
         callback_query: {
@@ -556,6 +806,210 @@ describe("TelegramBridge", () => {
     });
   });
 
+  describe("terminal Telegram replies", () => {
+    const retryNotice = "The reply failed. Please retry your message.";
+    const chat = { id: CHAT_ID, type: "supergroup" };
+    const inbound = (text: string, id: number, threadId?: number): TelegramUpdate => ({
+      update_id: id,
+      message: { message_id: id, from: { id: 99, is_bot: false, first_name: "User" }, chat, text, message_thread_id: threadId },
+    });
+
+    function setupTurn() {
+      const client = createMockClient();
+      const session = { client, conversation: Symbol(), isStreaming: false };
+      vi.mocked(client.prompt).mockImplementation(async () => { session.isStreaming = true; });
+      setup([], new Map([[200, "s1"]]), new Map([["s1", 200]]), new Map([["s1", session]]));
+      bridge.setGeneralSession("s1");
+      return session;
+    }
+
+    it.each(["sent", "resolves", "rejects"] as const)("finalizes a %s failed placeholder separately from the next reply", async (placeholderOutcome) => {
+      const session = setupTurn();
+      const placeholder = deferMessage();
+      const send = vi.mocked(api.sendMessage);
+      if (placeholderOutcome === "sent") send.mockResolvedValueOnce({ message_id: 10, chat });
+      else send.mockReturnValueOnce(placeholder.promise);
+      send.mockResolvedValueOnce({ message_id: 20, chat });
+
+      await bridge._testInjectUpdates([inbound("first", 1)]);
+      bridge.handleStreamingChunk("s1", "partial first");
+      const queued = bridge._testInjectUpdates([inbound("second", 2, 200)]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(session.client.prompt).toHaveBeenCalledTimes(1);
+      expect(send.mock.calls).toEqual([[CHAT_ID, "\u2026", {}]]);
+      session.isStreaming = false;
+      bridge.handleTurnFailure("s1");
+      bridge.handleTurnFailure("s1");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(session.client.prompt).toHaveBeenCalledTimes(2);
+      await queued;
+
+      bridge.handleStreamingChunk("s1", "partial second");
+      session.isStreaming = false;
+      bridge.handleAgentEnd("s1", "second final");
+      if (placeholderOutcome === "resolves") placeholder.resolve({ message_id: 10, chat });
+      if (placeholderOutcome === "rejects") placeholder.reject(new Error("private CLI information"));
+      await vi.advanceTimersByTimeAsync(5000);
+
+      const edits = vi.mocked(api.editMessageText).mock.calls;
+      expect(edits).toContainEqual([CHAT_ID, 20, "second final", { parse_mode: "HTML" }]);
+      expect(edits.filter(call => call[1] === 10)).toEqual(placeholderOutcome === "rejects" ? [] : [
+        [CHAT_ID, 10, retryNotice, { parse_mode: "HTML" }],
+      ]);
+      expect(send.mock.calls.filter(call => call[1] === retryNotice)).toEqual(placeholderOutcome === "rejects" ? [
+        [CHAT_ID, retryNotice, { parse_mode: "HTML" }],
+      ] : []);
+      expect(send.mock.calls.filter(call => call[1].includes("Done"))).toEqual([
+        [CHAT_ID, expect.stringContaining("Done"), { parse_mode: "HTML", message_thread_id: 200 }],
+      ]);
+      expect(session.client.abort).not.toHaveBeenCalled();
+    });
+
+    it.each([undefined, 200])("sends one failure notice with no text in thread %s", async threadId => {
+      const session = setupTurn();
+      await bridge._testInjectUpdates([inbound("will fail", 1, threadId)]);
+      session.isStreaming = false;
+      bridge.handleTurnFailure("s1");
+      bridge.handleTurnFailure("s1");
+      vi.mocked(api.sendChatAction).mockClear();
+      await vi.advanceTimersByTimeAsync(5000);
+
+      expect(api.sendMessage).toHaveBeenCalledExactlyOnceWith(CHAT_ID, retryNotice, {
+        parse_mode: "HTML", ...(threadId === undefined ? {} : { message_thread_id: threadId }),
+      });
+      expect(api.editMessageText).not.toHaveBeenCalled();
+      expect(api.sendChatAction).not.toHaveBeenCalled();
+    });
+
+    it("waits for an in-flight edit before editing the linked placeholder on failure", async () => {
+      setupTurn();
+      const partialEdit = deferMessage();
+      vi.mocked(api.editMessageText).mockReturnValueOnce(partialEdit.promise);
+      bridge.handleStreamingChunk("s1", "partial first");
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(api.editMessageText).toHaveBeenCalledExactlyOnceWith(CHAT_ID, 1, "partial first", { parse_mode: "HTML" });
+      bridge.handleStreamingChunk("s1", " more partial");
+      bridge.handleTurnFailure("s1");
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(api.editMessageText).toHaveBeenCalledTimes(1);
+      partialEdit.resolve({ message_id: 1, chat });
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(api.editMessageText).toHaveBeenCalledTimes(2);
+      expect(api.editMessageText).toHaveBeenLastCalledWith(CHAT_ID, 1, retryNotice, { parse_mode: "HTML" });
+      expect(api.sendMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not send a new message for a local failure with no placeholder", async () => {
+      setupTurn();
+      bridge.handleTurnFailure("s1");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(api.sendMessage).not.toHaveBeenCalled();
+      expect(api.editMessageText).not.toHaveBeenCalled();
+    });
+
+    it("sends a retry notice to the same topic if a failed placeholder was deleted", async () => {
+      const session = setupTurn();
+      await bridge._testInjectUpdates([inbound("will fail", 1, 200)]);
+      bridge.handleStreamingChunk("s1", "partial answer");
+      await vi.advanceTimersByTimeAsync(0);
+      vi.mocked(api.editMessageText).mockRejectedValueOnce(new Error("message to edit not found"));
+      session.isStreaming = false;
+      bridge.handleTurnFailure("s1");
+      await vi.advanceTimersByTimeAsync(5000);
+
+      expect(vi.mocked(api.sendMessage).mock.calls).toEqual([
+        [CHAT_ID, "\u2026", { message_thread_id: 200 }],
+        [CHAT_ID, retryNotice, { parse_mode: "HTML", message_thread_id: 200 }],
+      ]);
+    });
+
+    it.each(["topic reassignment", "bridge disposal"] as const)("drops a delayed terminal edit after %s", async (outcome) => {
+      const session = setupTurn();
+      const placeholder = deferMessage();
+      vi.mocked(api.sendMessage).mockReturnValueOnce(placeholder.promise);
+      await bridge._testInjectUpdates([inbound("linked prompt", 1, 200)]);
+      bridge.handleStreamingChunk("s1", "partial answer");
+      session.isStreaming = false;
+      bridge.handleAgentEnd("s1", "final answer");
+      if (outcome === "topic reassignment") vi.mocked(topicManager.getSessionForTopic).mockReturnValue("s2");
+      else bridge.clearStreamingState();
+      placeholder.resolve({ message_id: 10, chat });
+      await vi.advanceTimersByTimeAsync(5000);
+
+      expect(api.editMessageText).not.toHaveBeenCalled();
+      expect(vi.mocked(api.sendMessage).mock.calls.some(call => call[1] === "final answer")).toBe(false);
+    });
+
+    it("keeps restart status in the topic where the button was tapped during a General reply", async () => {
+      setupTurn();
+      await bridge._testInjectUpdates([inbound("General prompt", 1)]);
+      const onRestart = vi.fn().mockResolvedValue(true);
+      bridge.setOnRestartRequest(onRestart);
+      await bridge._testInjectUpdates([{
+        update_id: 2,
+        callback_query: {
+          id: "restart-linked",
+          from: { id: 99, is_bot: false, first_name: "User" },
+          message: { message_id: 2, chat, message_thread_id: 200 },
+          data: "restart:s1",
+        },
+      }]);
+      expect(onRestart).toHaveBeenCalledExactlyOnceWith("s1");
+      expect(api.sendMessage).toHaveBeenCalledExactlyOnceWith(CHAT_ID, expect.stringContaining("Restarting"), { message_thread_id: 200 });
+    });
+
+    it("ignores a cancelled preparation that rejects after the next turn starts", async () => {
+      const session = setupTurn();
+      let rejectPreparation!: (reason: Error) => void;
+      vi.mocked(session.client.prompt).mockReturnValueOnce(new Promise((_, reject) => { rejectPreparation = reject; }));
+      const delivery = bridge._testInjectUpdates([inbound("cancel me", 1), inbound("keep me", 2, 200)]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(session.client.prompt).toHaveBeenCalledTimes(1);
+      bridge.clearStreamingState("s1");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(session.client.prompt).toHaveBeenCalledTimes(2);
+      await delivery;
+
+      bridge.handleStreamingChunk("s1", "next draft");
+      rejectPreparation(new Error("canceled after startup"));
+      await vi.advanceTimersByTimeAsync(0);
+      session.isStreaming = false;
+      bridge.handleAgentEnd("s1", "next final");
+      expect(api.editMessageText).toHaveBeenCalledExactlyOnceWith(CHAT_ID, 1, "next final", { parse_mode: "HTML" });
+      expect(vi.mocked(api.sendMessage).mock.calls).toEqual([
+        [CHAT_ID, "\u2026", { message_thread_id: 200 }],
+        [CHAT_ID, expect.stringContaining("Done"), { parse_mode: "HTML", message_thread_id: 200 }],
+      ]);
+    });
+
+    it("finalizes two successful replies even if the first placeholder is still pending", async () => {
+      const session = setupTurn();
+      const firstPlaceholder = deferMessage();
+      vi.mocked(api.sendMessage).mockReturnValueOnce(firstPlaceholder.promise);
+      await bridge._testInjectUpdates([inbound("first", 1)]);
+      bridge.handleStreamingChunk("s1", "first draft");
+      const queued = bridge._testInjectUpdates([inbound("second", 2, 200)]);
+      await vi.advanceTimersByTimeAsync(0);
+      session.isStreaming = false;
+      bridge.handleAgentEnd("s1", "first final");
+      await queued;
+      bridge.handleStreamingChunk("s1", "second draft");
+      session.isStreaming = false;
+      bridge.handleAgentEnd("s1", "second final");
+      await vi.advanceTimersByTimeAsync(0);
+      firstPlaceholder.resolve({ message_id: 10, chat });
+      await vi.advanceTimersByTimeAsync(3000);
+
+      expect(vi.mocked(api.editMessageText).mock.calls).toEqual([
+        [CHAT_ID, 1, "second final", { parse_mode: "HTML" }],
+        [CHAT_ID, 10, "first final", { parse_mode: "HTML" }],
+      ]);
+      expect(vi.mocked(api.sendMessage).mock.calls.map(call => call[2])).toEqual([
+        {}, { parse_mode: "HTML" }, { message_thread_id: 200 }, { parse_mode: "HTML", message_thread_id: 200 },
+      ]);
+    });
+  });
+
   describe("streaming", () => {
     it("sends placeholder on first chunk and stores message_id", async () => {
       setup([], new Map(), new Map([["s1", 300]]));
@@ -620,9 +1074,13 @@ describe("TelegramBridge", () => {
     it("stops typing only for the cleared session", async () => {
       const first = createMockClient();
       const second = createMockClient();
+      const firstSession = { client: first, isStreaming: false };
+      const secondSession = { client: second, isStreaming: false };
+      vi.mocked(first.prompt).mockImplementation(async () => { firstSession.isStreaming = true; });
+      vi.mocked(second.prompt).mockImplementation(async () => { secondSession.isStreaming = true; });
       setup([], new Map([[200, "s1"], [300, "s2"]]), new Map([["s1", 200], ["s2", 300]]), new Map([
-        ["s1", { client: first, isStreaming: false }],
-        ["s2", { client: second, isStreaming: false }],
+        ["s1", firstSession],
+        ["s2", secondSession],
       ]));
       const promptUpdate = (threadId: number, id: number): TelegramUpdate => ({
         update_id: id,
@@ -640,6 +1098,7 @@ describe("TelegramBridge", () => {
       vi.mocked(api.sendChatAction).mockClear();
 
       bridge.clearStreamingState("s1");
+      firstSession.isStreaming = false;
       await vi.advanceTimersByTimeAsync(4500);
       expect(vi.mocked(api.sendChatAction).mock.calls).toEqual([[CHAT_ID, "typing", { message_thread_id: 300 }]]);
       expect(api.sendMessage).not.toHaveBeenCalled();
@@ -1013,6 +1472,31 @@ describe("TelegramBridge", () => {
       { file_id: "small", file_unique_id: "s", width: 90, height: 90 },
       { file_id: "large", file_unique_id: "l", width: 800, height: 600 },
     ];
+
+    it("does not deliver a photo whose conversation changes during download", async () => {
+      const oldClient = createMockClient();
+      const replacement = createMockClient();
+      setup([], new Map([[200, "s1"]]), new Map([["s1", 200]]), new Map([
+        ["s1", { client: oldClient, conversation: Symbol(), isStreaming: false }],
+      ]));
+      let finishDownload!: (image: { base64: string; mimeType: string }) => void;
+      vi.mocked(api.downloadFile).mockReturnValueOnce(new Promise(resolve => { finishDownload = resolve; }));
+      const delivery = bridge._testInjectUpdates([{
+        update_id: 1,
+        message: {
+          message_id: 1, from: { id: 99, is_bot: false, first_name: "User" },
+          chat: { id: CHAT_ID, type: "supergroup" }, message_thread_id: 200,
+          photo: [{ file_id: "p1", file_unique_id: "u1", width: 100, height: 100 }],
+        },
+      }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(api.downloadFile).toHaveBeenCalledTimes(1);
+      sessions.set("s1", { client: replacement, conversation: Symbol(), isStreaming: false });
+      finishDownload({ base64: "aW1hZ2VkYXRh", mimeType: "image/jpeg" });
+      await delivery;
+      expect(oldClient.prompt).not.toHaveBeenCalled();
+      expect(replacement.prompt).not.toHaveBeenCalled();
+    });
 
     it("routes photo-only message with image", async () => {
       const client = createMockClient();

@@ -107,7 +107,7 @@ export type ExtensionToWebviewMessage =
   | { type: "auto_retry_start"; costEpoch?: string; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
   | { type: "auto_retry_end"; costEpoch?: string; success: boolean; attempt: number; finalError?: string }
   | { type: "extension_ui_request"; id: string; method: string; title?: string; message?: string; options?: string[]; allowMultiple?: boolean; placeholder?: string; prefill?: string; timeout?: number; notifyType?: string; statusKey?: string; statusText?: string; widgetKey?: string; widgetLines?: string[]; text?: string }
-  | { type: "error"; costEpoch?: string; message: string }
+  | { type: "error"; costEpoch?: string; message: string; turnFailed?: true }
   | { type: "process_exit"; costEpoch?: string; code: number | null; signal: string | null; detail?: string }
   | { type: "commands"; commands: CommandInfo[] }
   | { type: "available_models"; models: AvailableModelInfo[] }
@@ -138,7 +138,7 @@ export type ExtensionToWebviewMessage =
   | { type: "extension_error"; extensionPath: string; event: string; error: string }
   | { type: "steer_persisted" }
 
-  | { type: "cost_update"; costEpoch?: string; runId: string; turnCost: number; cumulativeCost: number; tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; reasoningOutput?: number } }
+  | { type: "cost_update"; costEpoch?: string; usageUnavailable?: true; runId: string; turnCost: number; cumulativeCost: number; tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; reasoningOutput?: number } }
   | { type: "extensions_ready" | "session_state_changed" }
   | { type: "execution_complete"; runId: string; status: string; stats?: unknown }
   | { type: "terminal_output"; data: string }

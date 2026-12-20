@@ -280,6 +280,20 @@ function acknowledgeLegacyPrompt(): void {
   }
 }
 
+function finishAgentTurn(failed: boolean): void {
+  telegramTurn = false;
+  if (state.isPending && !state.pendingPromptDraft) clearPendingPromptFeedback();
+  state.isStreaming = false;
+  state.processHealth = "responsive";
+  announceToScreenReader(failed ? "Response failed." : "Response complete.");
+  flushToolEndQueue();
+  if (uiDialogs.hasPending()) uiDialogs.expireAllPending(failed ? "Agent failed" : "Agent finished");
+  document.querySelectorAll(".gsd-steer-note").forEach((el) => el.remove());
+  renderer.finalizeCurrentTurn();
+  updateInputUI();
+  updateOverlayIndicators();
+}
+
 function clearPendingPromptFeedback(): void {
   state.isPending = false;
   renderer.clearPendingDots();
@@ -583,23 +597,7 @@ function handleMessage(event: MessageEvent): void {
 
     case "agent_end": {
       acknowledgeLegacyPrompt();
-      telegramTurn = false;
-      if (state.isPending && !state.pendingPromptDraft) clearPendingPromptFeedback();
-      state.isStreaming = false;
-      announceToScreenReader("Response complete.");
-      state.processHealth = "responsive";
-      // Flush any pending staggered tool-end renders before finalizing the turn
-      flushToolEndQueue();
-      // Expire any pending UI dialogs — the backend's abort signal fires
-      // on agent_end, auto-resolving all pending dialogs to defaults.
-      // Mark them so the user sees they're no longer interactive.
-      if (uiDialogs.hasPending()) {
-        uiDialogs.expireAllPending("Agent finished");
-      }
-      document.querySelectorAll(".gsd-steer-note").forEach((el) => el.remove());
-      renderer.finalizeCurrentTurn();
-      updateInputUI();
-      updateOverlayIndicators();
+      finishAgentTurn(false);
       vscode.postMessage({ type: "get_session_stats" });
       break;
     }
@@ -1277,6 +1275,12 @@ function handleMessage(event: MessageEvent): void {
 
     case "error": {
       acknowledgeLegacyPrompt();
+      if (msg.turnFailed) {
+        if (!state.pendingPromptDraft) resetSendDebounce();
+        finishAgentTurn(true);
+        addSystemEntry(msg.message, "error");
+        break;
+      }
       if (state.isPending && !state.pendingPromptDraft) {
         clearPendingPromptFeedback();
         updateInputUI();
@@ -1581,6 +1585,17 @@ function handleMessage(event: MessageEvent): void {
     case "cost_update": {
       // v2 protocol: cumulative cost/token update from GSD PI.
       // GSD PI payload: { type, runId, turnCost, cumulativeCost, tokens: { input, output, cacheRead, cacheWrite } }
+      if (msg.usageUnavailable) {
+        // A billed failure may omit every token counter. Keep the last known totals.
+        if (Number.isFinite(msg.cumulativeCost)) {
+          lastMessageUsage = { cost: { total: msg.cumulativeCost - prevCostTotals.cost } };
+          prevCostTotals.cost = msg.cumulativeCost;
+          state.sessionStats.cost = msg.cumulativeCost;
+          updateHeaderUI();
+          updateFooterUI();
+        }
+        break;
+      }
       hasCostUpdateSource = true;
       const cu = (msg as any).data || (msg as any);
 

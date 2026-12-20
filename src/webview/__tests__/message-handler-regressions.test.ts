@@ -60,6 +60,22 @@ describe("webview cost epochs", () => {
     messageHandler.cleanup();
   });
 
+  it("keeps the token baseline when a failed turn reports only cost", () => {
+    sendCost(100, 1);
+    sendMessage({
+      type: "cost_update", runId: "same-panel", cumulativeCost: 1.5, turnCost: 0.5,
+      usageUnavailable: true, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    });
+    expect(state.sessionStats).toEqual({
+      cost: 1.5, tokens: { input: 100, output: 50, cacheRead: 20, cacheWrite: 10, total: 180 },
+    });
+    expect(messageHandler.getLastMessageUsage()).toEqual({ cost: { total: 0.5 } });
+    sendCost(120, 2);
+    expect(messageHandler.getLastMessageUsage()).toMatchObject({
+      input: 20, output: 10, cacheRead: 4, cacheWrite: 2, cost: { total: 0.5 },
+    });
+  });
+
   it("accepts untagged and tagged cost packets before a local reset", () => {
     sendCost(100, 1);
     expect(state.sessionStats).toEqual({

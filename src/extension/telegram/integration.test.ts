@@ -46,6 +46,7 @@ function buildMockFetch(): {
       text: typeof b?.text === "string" ? b.text : undefined,
       message_thread_id: typeof b?.message_thread_id === "number" ? b.message_thread_id : undefined,
     } satisfies TelegramMessage),
+    sendChatAction: () => true,
 
     editMessageText: (b) => ({
       message_id: b?.message_id as number,
@@ -242,6 +243,37 @@ describe("Telegram Integration (composed system)", () => {
     const last = sendCalls[sendCalls.length - 1];
     expect(last.body!.text).toBe("Here is my response.");
     expect(last.body!.message_thread_id).toBe(THREAD_ID);
+  });
+
+  it("sends a completed General reply only to General after prompt preparation returns", async () => {
+    await topicManager.syncOn(SESSION_ID, "RokketWrapper Session");
+    bridge.setGeneralSession(SESSION_ID);
+    bridge.setStreamingGranularity("final-only");
+    const session = sessions.get(SESSION_ID)!;
+    vi.mocked(client.prompt).mockImplementation(async () => { session.isStreaming = true; });
+
+    await bridge._testInjectUpdates([{
+      update_id: 1,
+      message: {
+        message_id: 100,
+        from: { id: 555, is_bot: false, first_name: "User" },
+        chat: { id: CHAT_ID, type: "supergroup" },
+        text: "question in General",
+      },
+    }]);
+    session.isStreaming = false;
+    bridge.handleAgentEnd(SESSION_ID, "General answer");
+    bridge.handleAgentEnd(SESSION_ID, "local answer without a placeholder");
+    await vi.advanceTimersByTimeAsync(0);
+
+    const sends = mockFetchState.apiCalls.filter(call => call.method === "sendMessage").map(call => call.body);
+    expect(sends.filter(body => body?.text === "General answer")).toEqual([
+      { chat_id: CHAT_ID, text: "General answer", parse_mode: "HTML" },
+    ]);
+    expect(sends.some(body => body?.text === "local answer without a placeholder")).toBe(false);
+    const done = sends.find(body => typeof body?.text === "string" && body.text.includes("Done"));
+    expect(done).toBeDefined();
+    expect(done).not.toHaveProperty("message_thread_id");
   });
 
   // -----------------------------------------------------------------------

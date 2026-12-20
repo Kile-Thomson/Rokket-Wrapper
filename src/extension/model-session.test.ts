@@ -4,21 +4,24 @@ import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type * as vscode from "vscode";
 import { RokketWrapperWebviewProvider } from "./webview-provider";
+import { ClaudeCodeProvider } from "./provider/ClaudeCodeProvider";
 import { CodexProvider } from "./provider/CodexProvider";
 import { discoverModels } from "./model-discovery";
 import { claudeModels, codexModels, type Backend } from "./model-catalog";
-import { TelegramApi } from "./telegram/api";
+import { TelegramApi, type TelegramMessage } from "./telegram/api";
 
 let preferredBackend: Backend;
-const { inspect, spawn, resolveShellEnv, showInformationMessage } = vi.hoisted(() => ({
+const { inspect, spawn, resolveShellEnv, showInformationMessage, executeCommand } = vi.hoisted(() => ({
   inspect: vi.fn<(key: string) => { globalValue?: string; workspaceValue?: string; workspaceFolderValue?: string } | undefined>(),
   spawn: vi.fn<(command: string, args: string[], options: SpawnOptions) => FakeChild>(),
   resolveShellEnv: vi.fn<() => Promise<Record<string, string>>>(),
   showInformationMessage: vi.fn(),
+  executeCommand: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock("vscode", () => ({
-  Uri: { joinPath: (_base: unknown, ...parts: string[]) => parts.join("/") },
+  Uri: { joinPath: (_base: unknown, ...parts: string[]) => parts.join("/"), file: (fsPath: string) => ({ fsPath }) },
+  commands: { executeCommand },
   env: { machineId: "test" },
   extensions: { getExtension: () => undefined },
   window: { showInformationMessage },
@@ -46,6 +49,7 @@ vi.mock("./workflow-fs-watcher", () => ({
   WorkflowFsWatcher: class {
     start() {}
     dispose() {}
+    rebindWebview() {}
     onProcessExit() {}
     onNewConversation() {}
   },
@@ -81,8 +85,9 @@ class FakeChild extends EventEmitter {
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>(done => { resolve = done; });
-  return { promise, resolve };
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
 }
 
 function pausePreparation() {
@@ -102,6 +107,7 @@ beforeEach(() => {
   resolveShellEnv.mockReset().mockResolvedValue({});
   vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected network call in offline fixture"));
   showInformationMessage.mockClear();
+  executeCommand.mockClear();
   vi.mocked(discoverModels).mockClear();
 });
 
@@ -141,7 +147,7 @@ function panel(model?: string, settings = new Map<string, unknown>([
   const globalState = { get: (key: string) => settings.get(key), update: (key: string, value: unknown) => settings.set(key, value) };
   const secrets = { get: async (key: string) => key === "gsd.telegramBotToken" ? "test-token" : undefined };
   const host = new RokketWrapperWebviewProvider({} as vscode.Uri, { globalState, secrets } as unknown as vscode.ExtensionContext,
-    { appendLine: vi.fn() } as unknown as vscode.OutputChannel);
+    { appendLine: vi.fn(), dispose: vi.fn() } as unknown as vscode.OutputChannel);
   return { host, ...connectPanel(host, "test"), settings };
 }
 
@@ -219,6 +225,107 @@ it("reuses a detached sidebar session and cost epoch after New Conversation", as
   expect(session.webview).toBeNull();
 });
 
+it("replays retained sidebar text before catalog discovery and stays on the same CLI thread", async () => {
+  const { host } = panel("gpt-6.3-astra");
+  const first = resolveSidebar(host);
+  await first.send("ready");
+  await first.send("launch_gsd");
+  await first.send("prompt", { text: "First prompt" });
+  const settled = spawn.mock.results[0].value;
+  settled.json({ type: "thread.started", thread_id: threadId });
+  settled.json({ type: "item.completed", item: { type: "agent_message", text: "First reply" } });
+  settled.json({ type: "turn.completed" });
+  const session = host["getSession"](first.id!);
+  const conversationId = session.conversationId;
+  expect(conversationId).toBeTruthy();
+  await first.send("prompt", { text: "Next prompt" });
+  first.dispose();
+
+  const active = spawn.mock.results[1].value;
+  active.json({ type: "item.completed", item: { type: "agent_message", text: "Before ready" } });
+  const discovery = deferred<Awaited<ReturnType<typeof discoverModels>>>();
+  vi.mocked(discoverModels).mockReturnValueOnce(discovery.promise);
+  inspect.mockImplementation(key => key === "codexPath" ? { globalValue: "fixture-codex" } : undefined);
+  const second = resolveSidebar(host);
+  const packets = () => second.posts.mock.calls.map(([packet]) => packet);
+  const ready = second.send("ready");
+  const launch = second.send("launch_gsd");
+  const beforeDiscovery = packets();
+  active.json({ type: "item.completed", item: { type: "agent_message", text: "During discovery" } });
+  active.json({ type: "turn.completed" });
+  discovery.resolve(codexModels([{ slug: "gpt-6.3-astra", supported_reasoning_levels: ["persistent"] }]));
+  await Promise.all([ready, launch]);
+  await second.send("ready");
+
+  expect(beforeDiscovery).toEqual(expect.arrayContaining([
+    expect.objectContaining({ type: "session_switched", state: expect.objectContaining({
+      sessionId: conversationId, model: expect.objectContaining({ id: "gpt-6.3-astra" }), thinkingLevel: "persistent",
+      isStreaming: true, promptBlock: null, restoreActive: false,
+    }), messages: [
+      expect.objectContaining({ role: "user", content: "First prompt" }),
+      expect.objectContaining({ role: "assistant", content: "First reply" }),
+      expect.objectContaining({ role: "user", content: "Next prompt" }),
+    ] }),
+    expect.objectContaining({ type: "agent_start" }),
+    expect.objectContaining({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Before ready" } }),
+  ]));
+  expect(packets().filter(packet => ["session_switched", "agent_start", "message_update", "agent_end"].includes(String(packet.type)))
+    .map(packet => packet.assistantMessageEvent ?? packet.type)).toEqual([
+    "session_switched", "agent_start", { type: "text_delta", delta: "Before ready" },
+    { type: "text_delta", delta: "During discovery" }, "agent_end",
+  ]);
+  await second.send("prompt", { text: "Follow up on the retained thread" });
+  expect(spawn).toHaveBeenCalledTimes(3);
+  expect(spawn.mock.calls[2][1]).toContain(threadId);
+  expect(spawn.mock.results[2].value.input).toBe("Follow up on the retained thread");
+  expect(session.conversationId).toBe(conversationId);
+
+  await second.send("new_conversation");
+  second.dispose();
+  const blank = resolveSidebar(host);
+  await blank.send("ready");
+  await blank.send("launch_gsd");
+  expect(blank.posts).not.toHaveBeenCalledWith(expect.objectContaining({ type: "session_switched" }));
+  expect(session.conversationId).toBeNull();
+  expect(session.conversationMessages).toEqual([]);
+  await blank.send("prompt", { text: "Independent thread" });
+  expect(spawn).toHaveBeenCalledTimes(4);
+  expect(spawn.mock.calls[3][1]).not.toContain(threadId);
+  expect(session.conversationId).not.toBe(conversationId);
+  blank.dispose();
+});
+
+it("replays an admitted prompt if the sidebar changes before its provider starts", async () => {
+  const { host } = panel("gpt-6.3-astra");
+  const first = resolveSidebar(host);
+  await first.send("ready");
+  const entered = deferred<void>();
+  const resume = deferred<void>();
+  const start = CodexProvider.prototype.start;
+  vi.spyOn(CodexProvider.prototype, "start").mockImplementationOnce(async function (this: CodexProvider, cwd) {
+    entered.resolve();
+    await resume.promise;
+    await start.call(this, cwd);
+  });
+  const prompt = first.send("prompt", { text: "Admitted before launch", promptId: "fixture-prompt" });
+  await entered.promise;
+  expect(first.posts).toHaveBeenCalledWith({ type: "prompt_accepted", promptId: "fixture-prompt" });
+  first.dispose();
+  const replacement = resolveSidebar(host);
+  await replacement.send("ready");
+  const launch = replacement.send("launch_gsd");
+  resume.resolve();
+  await Promise.all([prompt, launch]);
+  expect(replacement.posts).toHaveBeenCalledWith(expect.objectContaining({
+    type: "session_switched", state: expect.objectContaining({ sessionId: expect.any(String), isStreaming: false }),
+    messages: [expect.objectContaining({ role: "user", content: "Admitted before launch" })],
+  }));
+  expect(replacement.posts.mock.calls.filter(([packet]) => packet.type === "agent_start")).toHaveLength(1);
+  expect(spawn).toHaveBeenCalledTimes(1);
+  expect(spawn.mock.results[0].value.input).toBe("Admitted before launch");
+  replacement.dispose();
+});
+
 it("notifies the current sidebar when an in-flight launch finishes after reattachment", async () => {
   const { host } = panel("gpt-6.3-astra");
   const entered = deferred<void>();
@@ -293,9 +400,9 @@ it("keeps the legacy Codex CLI default when Claude is preferred", async () => {
   expect(spawn.mock.calls[0][1]).not.toContain("--model");
 });
 
-it("restores an unlisted Claude model when Codex is preferred", async () => {
-  const modelId = "claude-team-model";
-  vi.mocked(discoverModels).mockResolvedValueOnce(claudeModels([{ value: modelId }]));
+it.each(["claude-team-model", "claude-team-model[1m]"])("passes a saved Claude selection unchanged to the CLI: %s", async modelId => {
+  const resolvedModel = "claude-team-model";
+  vi.mocked(discoverModels).mockResolvedValueOnce(claudeModels([{ value: modelId, resolvedModel }]));
   const { send, settings } = panel();
   await send("set_model", { modelId, provider: "Claude Code CLI" });
   const restored = panel(undefined, settings);
@@ -304,6 +411,35 @@ it("restores an unlisted Claude model when Codex is preferred", async () => {
   const [command, args] = spawn.mock.calls[0];
   expect(command).toBe("claude");
   expect(args.slice(args.indexOf("--model"), args.indexOf("--model") + 2)).toEqual(["--model", modelId]);
+});
+
+it.each(["claude-sonnet-5[1m]", "sonnet"])("preserves the explicit Claude row %s when init reports the canonical model", async modelId => {
+  const models = claudeModels([
+    { value: "claude-sonnet-5", supportedEffortLevels: ["low"] },
+    { value: modelId, displayName: "Selected Claude row", supportedEffortLevels: ["xhigh"], contextWindow: 1_000_000 },
+  ]);
+  vi.mocked(discoverModels).mockResolvedValueOnce(models);
+  const { send, session, postMessage } = panel();
+  await send("set_model", { modelId, provider: "Claude Code CLI" });
+  await send("set_thinking_level", { level: "xhigh" });
+  await send("prompt", { text: "Use the explicit Claude model" });
+  postMessage.mockClear();
+
+  spawn.mock.results[0].value.json({ type: "system", subtype: "init", session_id: threadId, model: "claude-sonnet-5" });
+
+  expect(postMessage).toHaveBeenCalledWith({ type: "state", data: { model: models[1] } });
+  expect(session.activeModel).toBe("claude-sonnet-5");
+  expect(session.selectedModel).toBe(modelId);
+  expect(session.provider?.effort).toBe("xhigh");
+});
+
+it("reports the initialized model when Claude has no explicit selection", async () => {
+  preferredBackend = "claude-code";
+  const { send, session, postMessage } = panel();
+  await send("prompt", { text: "Use the auto-selected model" });
+  spawn.mock.results[0].value.json({ type: "system", subtype: "init", session_id: threadId, model: "claude-sonnet-5" });
+  expect(session.selectedModel).toBeNull();
+  expect(postMessage).toHaveBeenCalledWith({ type: "state", data: { model: expect.objectContaining({ id: "claude-sonnet-5" }) } });
 });
 
 it("honors the configured provider without forcing a model on first use", async () => {
@@ -475,12 +611,257 @@ async function offlineBridge(host: RokketWrapperWebviewProvider, sessionId = "te
   const bridge = host["bridge"]!;
   bridge.setStreamingGranularity("off");
   let id = 0;
-  const inject = (...messages: string[]) => bridge._testInjectUpdates(messages.map(text => ({
+  const update = (message: Partial<TelegramMessage>) => ({
     update_id: ++id,
-    message: { message_id: id, chat: { id: -1001, type: "supergroup" }, message_thread_id: 200, text },
-  })));
-  return { inject, sendMessage, sendChatAction, bridge, topics };
+    message: { message_id: id, chat: { id: -1001, type: "supergroup" }, ...message },
+  });
+  const inject = (...messages: string[]) => bridge._testInjectUpdates(messages.map(text => update({ text, message_thread_id: 200 })));
+  const injectGeneral = (text: string) => bridge._testInjectUpdates([update({ text })]);
+  const injectPhoto = (caption: string, ...following: string[]) => bridge._testInjectUpdates([update({
+    caption, message_thread_id: 200, photo: [{ file_id: "picture", file_unique_id: "unique", width: 1, height: 1 }],
+  }), ...following.map(text => update({ text, message_thread_id: 200 }))]);
+  return { inject, injectGeneral, injectPhoto, sendMessage, sendChatAction, bridge, topics };
 }
+
+it("drops a pending Telegram edit as soon as extension disposal starts", async () => {
+  const { host } = panel();
+  const { bridge, topics, sendMessage } = await offlineBridge(host);
+  bridge.setStreamingGranularity("throttled");
+  vi.spyOn(topics, "getTopicForSession").mockReturnValue(200);
+  const closing = deferred<void>();
+  vi.spyOn(topics, "disposeAll").mockReturnValue(closing.promise);
+  const placeholder = deferred<TelegramMessage>();
+  sendMessage.mockReturnValueOnce(placeholder.promise);
+  const edit = vi.spyOn(TelegramApi.prototype, "editMessageText")
+    .mockResolvedValue({ message_id: 1, chat: { id: -1001, type: "supergroup" } });
+  bridge.handleStreamingChunk("test", "Partial answer");
+  bridge.handleTurnFailure("test");
+  expect(sendMessage).toHaveBeenCalledTimes(1);
+  const disposing = host.disposeAsync();
+  placeholder.resolve({ message_id: 1, chat: { id: -1001, type: "supergroup" } });
+  await vi.advanceTimersByTimeAsync(0);
+  closing.resolve();
+  await disposing;
+  expect(edit).not.toHaveBeenCalled();
+});
+
+it.each(["resolves", "rejects"])("drops a photo that %s during host disposal and stops the old update batch", async outcome => {
+  const { host, send, session, postMessage } = panel();
+  const { injectPhoto, sendMessage, sendChatAction, topics } = await offlineBridge(host);
+  await send("set_model", selectClaude);
+  await send("prompt", { text: "Seed an idle provider" });
+  const child = spawn.mock.results[0].value;
+  child.json({ type: "result", subtype: "success", session_id: threadId });
+  expect(session.provider).not.toBeNull();
+  expect(session.isStreaming).toBe(false);
+  const write = vi.spyOn(child.stdin, "write");
+  postMessage.mockClear();
+  sendMessage.mockClear();
+  sendChatAction.mockClear();
+  const downloading = deferred<void>();
+  const download = deferred<Awaited<ReturnType<TelegramApi["downloadFile"]>>>();
+  vi.spyOn(TelegramApi.prototype, "getFile").mockResolvedValue({ file_id: "picture", file_unique_id: "unique", file_path: "picture.png" });
+  vi.spyOn(TelegramApi.prototype, "downloadFile").mockImplementationOnce(() => {
+    downloading.resolve();
+    return download.promise;
+  });
+  const closing = deferred<void>();
+  const disposeTopics = vi.spyOn(topics, "disposeAll").mockReturnValue(closing.promise);
+  const delivery = injectPhoto("Do not send this caption", "/whoami");
+  await downloading.promise;
+  const disposing = host.disposeAsync();
+  expect(host.disposeAsync()).toBe(disposing);
+  expect(disposeTopics).toHaveBeenCalledTimes(1);
+  if (outcome === "resolves") download.resolve({ base64: "aW1hZ2U=", mimeType: "image/png" });
+  else download.reject(new Error("Offline photo download failure"));
+  try {
+    await delivery;
+    expect.soft(write).not.toHaveBeenCalled();
+    expect.soft(spawn).toHaveBeenCalledTimes(1);
+    expect.soft(sendChatAction).not.toHaveBeenCalled();
+    expect.soft(sendMessage).not.toHaveBeenCalled();
+    expect.soft(postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "telegram_user_message" }));
+  } finally {
+    closing.resolve();
+    await disposing;
+  }
+  await vi.advanceTimersByTimeAsync(4500);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("cancels Telegram CLI preparation already inside the host before topic disposal finishes", async () => {
+  const { host, send, session, postMessage } = panel("gpt-6.3-astra");
+  const { inject, sendChatAction, topics } = await offlineBridge(host);
+  await send("launch_gsd");
+  const gate = pausePreparation();
+  const closing = deferred<void>();
+  vi.spyOn(topics, "disposeAll").mockReturnValue(closing.promise);
+  const preparation = vi.spyOn(session.provider!, "prompt");
+  const delivery = inject("Do not launch for this prompt");
+  await gate.entered;
+  expect(preparation).toHaveBeenCalledTimes(1);
+  expect(sendChatAction).toHaveBeenCalledTimes(1);
+  const preparing = preparation.mock.results[0].value;
+  const disposing = host.disposeAsync();
+  gate.resume();
+  try {
+    await Promise.all([delivery, preparing]);
+    expect.soft(spawn).not.toHaveBeenCalled();
+    expect.soft(postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "telegram_user_message" }));
+    expect.soft(sendChatAction).toHaveBeenCalledTimes(1);
+  } finally {
+    closing.resolve();
+    await disposing;
+  }
+  await vi.advanceTimersByTimeAsync(4500);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("does not resume Telegram delivery waiting for host provider startup during disposal", async () => {
+  const { host, send, session, postMessage } = panel("gpt-6.3-astra");
+  const { inject, topics } = await offlineBridge(host);
+  await send("launch_gsd");
+  await send("set_model", selectClaude);
+  const entered = deferred<void>();
+  const resume = deferred<void>();
+  const realStart = ClaudeCodeProvider.prototype.start;
+  vi.spyOn(ClaudeCodeProvider.prototype, "start").mockImplementationOnce(async function (this: ClaudeCodeProvider, cwd) {
+    await realStart.call(this, cwd);
+    entered.resolve();
+    await resume.promise;
+  });
+  const closing = deferred<void>();
+  vi.spyOn(topics, "disposeAll").mockReturnValue(closing.promise);
+  const delivery = inject("Do not prompt the newly launched provider");
+  await entered.promise;
+  const launch = session.launchPromise!;
+  const prompt = vi.spyOn(session.provider!, "prompt");
+  const disposing = host.disposeAsync();
+  resume.resolve();
+  try {
+    await launch;
+    await vi.advanceTimersByTimeAsync(0);
+    expect.soft(prompt).not.toHaveBeenCalled();
+    expect.soft(spawn).not.toHaveBeenCalled();
+    expect.soft(postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "telegram_user_message" }));
+  } finally {
+    closing.resolve();
+    await Promise.all([delivery, disposing]);
+  }
+});
+
+it("does not open a Telegram-requested window after disposal starts during the handoff write", async () => {
+  const { host, settings } = panel();
+  const { injectGeneral, topics } = await offlineBridge(host);
+  const writing = deferred<void>();
+  const write = deferred<void>();
+  const originalUpdate = host["context"].globalState.update.bind(host["context"].globalState);
+  vi.spyOn(host["context"].globalState, "update").mockImplementation(async (key, value) => {
+    if (key === "gsd.telegramPendingLaunch" && value !== undefined) {
+      writing.resolve();
+      await write.promise;
+    }
+    await originalUpdate(key, value);
+  });
+  const closing = deferred<void>();
+  vi.spyOn(topics, "disposeAll").mockReturnValue(closing.promise);
+  const delivery = injectGeneral("/launch .");
+  await writing.promise;
+  const disposing = host.disposeAsync();
+  write.resolve();
+  try {
+    await delivery;
+    expect(executeCommand).not.toHaveBeenCalled();
+    expect(settings.get("gsd.telegramPendingLaunch")).toBeUndefined();
+  } finally {
+    closing.resolve();
+    await disposing;
+  }
+});
+
+it("retains a Telegram-only prompt before its reply and replays it once when the sidebar reattaches", async () => {
+  const { host, settings } = panel();
+  const firstView = resolveSidebar(host);
+  const session = host["getSession"](firstView.id!);
+  const { injectPhoto } = await offlineBridge(host, firstView.id!);
+  const image = { base64: "Zml4dHVyZSBwaWN0dXJl", mimeType: "image/png" };
+  vi.spyOn(TelegramApi.prototype, "getFile").mockResolvedValue({ file_id: "picture", file_unique_id: "unique", file_path: "picture.png" });
+  vi.spyOn(TelegramApi.prototype, "downloadFile").mockResolvedValue(image);
+  await firstView.send("set_model", selectClaude);
+  await firstView.send("launch_gsd");
+
+  await injectPhoto("Look at the photo");
+  const child = spawn.mock.results[0].value;
+  const conversationId = session.conversationId;
+  expect(conversationId).toBeTruthy();
+  expect(session.selectedModel).toBe(selectClaude.modelId);
+  expect(session.conversationMessages).toEqual([{ role: "user", text: "Look at the photo", timestamp: expect.any(Number) }]);
+  expect(child.input).toContain(image.base64);
+  const livePackets = firstView.posts.mock.calls.map(([message]) => message.type);
+  expect(livePackets.filter(type => type === "telegram_user_message")).toHaveLength(1);
+  expect(livePackets.indexOf("telegram_user_message")).toBeLessThan(livePackets.indexOf("agent_start"));
+
+  firstView.dispose();
+  child.json({ type: "assistant", message: { content: [{ type: "text", text: "Partial telegram reply" }] } });
+  const nextView = resolveSidebar(host);
+  await nextView.send("ready");
+  expect(nextView.id).toBe(firstView.id);
+  expect(nextView.posts).toHaveBeenCalledWith(expect.objectContaining({
+    type: "session_switched", state: expect.objectContaining({ sessionId: conversationId, isStreaming: true }),
+    messages: [expect.objectContaining({ role: "user", content: "Look at the photo" })],
+  }));
+  expect(nextView.posts).toHaveBeenCalledWith(expect.objectContaining({
+    type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Partial telegram reply" },
+  }));
+  expect(nextView.posts).not.toHaveBeenCalledWith(expect.objectContaining({ type: "telegram_user_message" }));
+  child.json({ type: "result", subtype: "success", session_id: threadId });
+  expect(settings.get(savedHistoryKey)).toMatchObject([{ id: conversationId, messages: [
+    { role: "user", text: "Look at the photo" }, { role: "assistant", text: "Partial telegram reply" },
+  ] }]);
+  expect(JSON.stringify(settings.get(savedHistoryKey))).not.toContain(image.base64);
+});
+
+it("retains linked prompts alongside local prompts, excludes General, and starts a new Telegram transcript", async () => {
+  const { host, send, session, postMessage } = panel();
+  const { bridge, inject, injectGeneral } = await offlineBridge(host);
+  bridge.setGeneralSession("test");
+  await send("set_model", selectClaude);
+  await send("prompt", { text: "Local question" });
+  const child = spawn.mock.results[0].value;
+  const previousId = session.conversationId;
+  child.json({ type: "result", subtype: "success", session_id: threadId });
+  await injectGeneral("General question");
+  expect(child.input).toContain("General question");
+  expect(postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "telegram_user_message", text: "General question" }));
+  child.json({ type: "result", subtype: "success", session_id: threadId });
+  await inject("Linked question");
+  expect(session.conversationId).toBe(previousId);
+  expect(session.conversationMessages.map(message => message.text)).toEqual(["Local question", "Linked question"]);
+  await send("new_conversation");
+  expect(session.conversationId).toBeNull();
+  expect(session.conversationMessages).toEqual([]);
+  await inject("Start a new Telegram conversation");
+  expect(session.conversationId).toBeTruthy();
+  expect(session.conversationId).not.toBe(previousId);
+  expect(session.conversationMessages.map(message => message.text)).toEqual(["Start a new Telegram conversation"]);
+  expect(session.selectedModel).toBe(selectClaude.modelId);
+});
+
+it("does not mirror or retain a linked prompt rejected before the provider starts the turn", async () => {
+  const { host, send, session, postMessage } = panel();
+  const { inject, sendMessage } = await offlineBridge(host);
+  await send("set_model", selectClaude);
+  await send("launch_gsd");
+  spawn.mockImplementationOnce(() => { throw new Error("Offline launch rejection"); });
+  await inject("Do not retain a rejected prompt");
+  expect(spawn).toHaveBeenCalledTimes(1);
+  expect(postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "telegram_user_message" }));
+  expect(session.conversationId).toBeNull();
+  expect(session.conversationMessages).toEqual([]);
+  expect(sendMessage).toHaveBeenCalledTimes(1);
+  expect(sendMessage.mock.calls[0][1]).toMatch(/retry/i);
+  expect(sendMessage.mock.calls[0][1]).not.toContain("Offline launch rejection");
+});
 
 it.each(["before", "after"])("rejects a local draft %s Telegram starts streaming", async order => {
   const { host, send, postMessage } = panel("gpt-6.3-astra");
@@ -729,10 +1110,140 @@ it("tags provider turn, usage, failure and cancellation packets with the owning 
   child.json({ type: "assistant", message: { content: [{ type: "text", text: "Ignored old reply" }] } });
   expect(packets().filter(message => turnTypes.includes(String(message.type)))).toEqual([{ type: "agent_end", costEpoch, messages: [] }]);
   await send("prompt", { text: "Fail the next turn" });
-  spawn.mock.results[1].value.json({ type: "result", subtype: "error_during_execution", is_error: true });
+  spawn.mock.results[1].value.emit("close", 1, null);
   expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "agent_start", costEpoch: nextEpoch }));
   expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "process_exit", costEpoch: nextEpoch }));
   expect(postMessage).toHaveBeenCalledWith({ type: "process_status", status: "crashed", costEpoch: nextEpoch });
+});
+
+it.each([true, false])("recovers from a failed Claude result (usage available: %s)", async hasUsage => {
+  const { host, send, session, postMessage, settings } = panel();
+  const status = vi.fn();
+  host.onStatusUpdate(status);
+  await send("set_model", selectClaude);
+  const costEpoch = "fixture-epoch";
+  await send("new_conversation", { costEpoch });
+  await send("prompt", { text: "Begin the retained conversation" });
+  const child = spawn.mock.results[0].value;
+  const provider = session.provider;
+  const conversationId = session.conversationId;
+  child.json({ type: "system", subtype: "init", session_id: threadId, model: "claude-sonnet-5" });
+  child.json({ type: "result", subtype: "success", session_id: threadId, total_cost_usd: 0 });
+
+  const { bridge, inject, sendMessage, sendChatAction, topics } = await offlineBridge(host);
+  vi.spyOn(topics, "getTopicForSession").mockImplementation(id => id === "test" ? 200 : undefined);
+  bridge.setStreamingGranularity("throttled");
+  const end = vi.spyOn(bridge, "handleAgentEnd");
+  const edit = vi.spyOn(TelegramApi.prototype, "editMessageText")
+    .mockResolvedValue({ message_id: 1, chat: { id: -1001, type: "supergroup" } });
+  await inject("Send a prompt that fails");
+  expect(child.input).toContain("Send a prompt that fails");
+  child.json({ type: "assistant", message: { content: [{ type: "text", text: "Unfinished reply" }] } });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(sendMessage).toHaveBeenCalledTimes(1);
+  expect(sendChatAction).toHaveBeenCalledTimes(1);
+  postMessage.mockClear();
+
+  const failedResult = {
+    type: "result", subtype: "success", is_error: true, session_id: threadId, total_cost_usd: 0.25,
+    ...(hasUsage ? { modelUsage: { "claude-sonnet-5": {
+      inputTokens: 7, outputTokens: 3, cacheReadInputTokens: 2, cacheCreationInputTokens: 1, contextWindow: 1234,
+    } } } : {}),
+  };
+  child.json(failedResult);
+  child.json(failedResult);
+  await vi.advanceTimersByTimeAsync(10_000);
+  const failedPackets = postMessage.mock.calls.map(([message]) => message);
+  expect(failedPackets.filter(packet => packet.type === "error")).toEqual([{
+    type: "error", message: "Claude Code reported a failed turn.", turnFailed: true, costEpoch,
+  }]);
+  expect(failedPackets.filter(packet => packet.type === "cost_update")).toEqual([expect.objectContaining({
+    costEpoch, runId: "test", turnCost: 0.25, cumulativeCost: 0.25,
+    tokens: hasUsage ? { input: 7, output: 3, cacheRead: 2, cacheWrite: 1 } : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    ...(hasUsage ? {} : { usageUnavailable: true }),
+  })]);
+  if (hasUsage) {
+    expect(failedPackets.find(packet => packet.type === "cost_update")).not.toHaveProperty("usageUnavailable");
+    expect(postMessage).toHaveBeenCalledWith({ type: "session_stats", costEpoch, data: { contextWindow: 1234 } });
+  }
+  expect(failedPackets.map(packet => packet.type)).not.toContain("agent_end");
+  expect(failedPackets.map(packet => packet.type)).not.toContain("process_exit");
+  expect(failedPackets.map(packet => packet.type)).not.toContain("process_status");
+  expect(session.provider).toBe(provider);
+  expect(session.isStreaming).toBe(false);
+  expect(session.providerFailed).toBe(false);
+  expect(status).toHaveBeenLastCalledWith(expect.objectContaining({ isStreaming: false, cost: 0.25 }));
+  expect(child.kill).not.toHaveBeenCalled();
+  expect(settings.has(savedHistoryKey)).toBe(false);
+  expect(session.currentAssistantText).toBe("");
+  expect(session.lastUserMessage).toBeNull();
+  expect(end).not.toHaveBeenCalled();
+  expect(edit).toHaveBeenCalledTimes(1);
+  const failureText = edit.mock.calls[0][2];
+  expect(failureText).toMatch(/failed.*retry/is);
+  expect(failureText).not.toMatch(/Done|Claude Code reported/i);
+  expect(sendMessage).toHaveBeenCalledTimes(1);
+  expect(sendChatAction).toHaveBeenCalledTimes(1);
+
+  bridge.setStreamingGranularity("off");
+  await inject("Retry on the same thread");
+  expect(child.input).toContain("Retry on the same thread");
+  expect(spawn).toHaveBeenCalledTimes(1);
+  expect(session.conversationId).toBe(conversationId);
+  child.json({ type: "assistant", message: { content: [{ type: "text", text: "Successful retry" }] } });
+  child.json({ type: "result", subtype: "success", session_id: threadId, total_cost_usd: 0.5 });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(end).toHaveBeenCalledExactlyOnceWith("test", "Successful retry");
+  expect(sendMessage.mock.calls.filter(([, text]) => text.includes("Successful retry"))).toEqual([
+    [-1001, expect.stringContaining("Successful retry"), expect.objectContaining({ message_thread_id: 200 })],
+  ]);
+  expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "agent_end", costEpoch }));
+  expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({
+    type: "cost_update", costEpoch, turnCost: 0.25, cumulativeCost: 0.5, usageUnavailable: true,
+  }));
+  expect(session.conversationMessages.filter(message => message.role === "assistant").map(message => message.text))
+    .toEqual(["Successful retry"]);
+  expect(settings.has(savedHistoryKey)).toBe(true);
+});
+
+it("keeps a failed Claude history restore blocked across sidebar reattachment", async () => {
+  const { host, settings } = panel();
+  settings.set(savedHistoryKey, [savedRecord()]);
+  const first = resolveSidebar(host);
+  await first.send("set_model", selectClaude);
+  await first.send("switch_session", { path: "saved-session" });
+  const summary = spawn.mock.results[0].value;
+  expect(summary.input).toContain("Earlier prompt");
+  first.dispose();
+  const second = resolveSidebar(host);
+  await second.send("ready");
+  await second.send("launch_gsd");
+  expect(second.posts).toHaveBeenCalledWith(expect.objectContaining({ type: "session_switched", state: expect.objectContaining({
+    sessionId: "saved-session", promptBlock: "restore", restoreActive: true,
+  }), messages: [{ role: "user", content: "Earlier prompt", timestamp: 1 }] }));
+  expect(spawn).toHaveBeenCalledTimes(1);
+  summary.json({ type: "result", subtype: "error_during_execution", session_id: threadId, total_cost_usd: 0.25 });
+  expect(second.posts).toHaveBeenCalledWith(expect.objectContaining({ type: "error", turnFailed: true }));
+  expect(second.posts).not.toHaveBeenCalledWith(expect.objectContaining({ type: "agent_end" }));
+  expect(second.posts).not.toHaveBeenCalledWith(expect.objectContaining({ type: "process_exit" }));
+  expect(summary.kill).toHaveBeenCalledExactlyOnceWith("SIGTERM");
+  expect(host["getSession"](second.id!).workflowFsWatcher).toBeNull();
+  second.dispose();
+
+  const third = resolveSidebar(host);
+  await third.send("ready");
+  await third.send("launch_gsd");
+  expect(third.posts).toHaveBeenCalledWith(expect.objectContaining({ type: "session_switched", state: expect.objectContaining({
+    sessionId: "saved-session", promptBlock: "restore", restoreActive: false,
+  }) }));
+  await third.send("prompt", { text: "Do not send against an incomplete summary", promptId: "restore-blocked" });
+  expect(third.posts).toHaveBeenCalledWith({ type: "prompt_blocked", reason: "restore", promptId: "restore-blocked" });
+  expect(spawn).toHaveBeenCalledTimes(1);
+  await third.send("new_conversation");
+  await third.send("prompt", { text: "Start fresh instead" });
+  expect(spawn).toHaveBeenCalledTimes(2);
+  expect(spawn.mock.calls[1][1]).not.toContain(threadId);
+  third.dispose();
 });
 
 it("asks for an explicit model if launching before ready with an unknown legacy selection", async () => {
@@ -803,12 +1314,14 @@ it("can send normally after choosing a model when history was not replaced", asy
 });
 
 it("does not route a real Telegram delivery through an unknown legacy selection", async () => {
-  const { host, send } = panel("team/legacy-model");
+  const { host, send, session, postMessage } = panel("team/legacy-model");
   const { inject, sendMessage } = await offlineBridge(host);
   await send("launch_gsd");
   await inject("Blocked Telegram prompt");
   expect(spawn).not.toHaveBeenCalled();
-  expect(sendMessage).toHaveBeenCalledWith(-1001, expect.stringContaining("could not be delivered"), expect.anything());
+  expect(sendMessage).toHaveBeenCalledExactlyOnceWith(-1001, expect.stringMatching(/retry/i), expect.objectContaining({ message_thread_id: 200 }));
+  expect(postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "telegram_user_message" }));
+  expect(session.conversationId).toBeNull();
   expect(showInformationMessage).toHaveBeenCalledWith(expect.stringContaining("Select model"));
   await send("set_model", { modelId: "gpt-6.3-astra", provider: "OpenAI" });
   await inject("Send through chosen Codex model");
@@ -848,6 +1361,59 @@ it("queues Telegram during restore preparation and waits for the summary turn to
   expect(spawn.mock.calls[1][1].slice(0, 2)).toEqual(["exec", "resume"]);
   expect(spawn.mock.calls[1][1]).toContain(threadId);
   expect(spawn.mock.results[1].value.input).toBe("Telegram after restore");
+});
+
+it("drains two restored Telegram prompts on the same Claude process without interrupting a reply", async () => {
+  const { host, send, session, settings } = panel();
+  const { inject, sendMessage } = await offlineBridge(host);
+  await send("set_model", selectClaude);
+  settings.set(savedHistoryKey, [savedRecord()]);
+  await send("switch_session", { path: "saved-session" });
+  const child: FakeChild = spawn.mock.results[0].value;
+  const questions = () => child.input.trim().split("\n").map(line => JSON.parse(line).message.content[0].text);
+  const summary = questions()[0];
+  expect(summary).toContain("Earlier prompt");
+  child.json({ type: "system", subtype: "init", session_id: threadId, model: "claude-sonnet-5" });
+
+  const first = "First queued question";
+  const second = "Second queued question";
+  const queued = inject(first, second);
+  await vi.advanceTimersByTimeAsync(119_000);
+  expect(questions()).toEqual([summary]);
+  expect(child.kill).not.toHaveBeenCalled();
+
+  const write = child.stdin.write.bind(child.stdin);
+  vi.spyOn(child.stdin, "write").mockImplementationOnce((chunk, encoding, callback) => {
+    const wrote = write(chunk, encoding);
+    if (typeof callback === "function") setTimeout(callback, 2_000);
+    return wrote;
+  });
+  child.json({ type: "result", subtype: "success", session_id: threadId });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(questions()).toEqual([summary, first]);
+  expect(session.isStreaming).toBe(true);
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(child.kill).not.toHaveBeenCalled();
+  expect(questions()).toEqual([summary, first]);
+  expect(session.pendingPrompt).toBeNull();
+  expect(session.isStreaming).toBe(true);
+
+  child.json({ type: "assistant", message: { content: [{ type: "text", text: "First reply" }] } });
+  child.json({ type: "result", subtype: "success", session_id: threadId });
+  await vi.advanceTimersByTimeAsync(800);
+  await queued;
+  expect(spawn).toHaveBeenCalledTimes(1);
+  expect(child.kill).not.toHaveBeenCalled();
+  expect(questions()).toEqual([summary, first, second]);
+  expect(session.isStreaming).toBe(true);
+  child.json({ type: "assistant", message: { content: [{ type: "text", text: "Second reply" }] } });
+  child.json({ type: "result", subtype: "success", session_id: threadId });
+  expect(session.conversationId).toBe("saved-session");
+  expect(session.conversationMessages.map(message => [message.role, message.text])).toEqual([
+    ["user", "Earlier prompt"], ["user", first], ["assistant", "First reply"],
+    ["user", second], ["assistant", "Second reply"],
+  ]);
+  expect(sendMessage).not.toHaveBeenCalledWith(-1001, expect.stringContaining("could not be delivered"), expect.anything());
 });
 
 it.each(["saved-session", "other-session"])("keeps queued Telegram on the streaming restore when History requests %s", async path => {
@@ -984,9 +1550,15 @@ it.each(["interrupt", "stop", "new_conversation", "terminal failure"])("clears a
   else await send(action);
   child.json({ type: "turn.completed" });
   await vi.advanceTimersByTimeAsync(10_000);
-  expect(clear).toHaveBeenCalledExactlyOnceWith("test");
   expect(sendChatAction).toHaveBeenCalledTimes(1);
-  expect(edit).not.toHaveBeenCalled();
+  if (action === "terminal failure") {
+    expect(edit).toHaveBeenCalledTimes(1);
+    expect(edit.mock.calls[0][2]).toMatch(/failed.*retry/is);
+    expect(edit.mock.calls[0][2]).not.toMatch(/Done|Codex/i);
+  } else {
+    expect(clear).toHaveBeenCalledExactlyOnceWith("test");
+    expect(edit).not.toHaveBeenCalled();
+  }
   expect(sendMessage).not.toHaveBeenCalledWith(-1001, expect.stringContaining("Done"), expect.anything());
 });
 

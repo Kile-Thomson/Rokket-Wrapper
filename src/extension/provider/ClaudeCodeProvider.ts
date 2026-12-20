@@ -1,7 +1,7 @@
 import type { ChildProcess } from "child_process";
 import spawn from "cross-spawn";
 import { createCliEnvironment, resolveCliExecutable } from "../cli-executable";
-import { IAgentProvider } from "./IAgentProvider";
+import { IAgentProvider, type AgentEndStats, type UsageInfo } from "./IAgentProvider";
 import { resolveShellEnv } from "../shell-env";
 
 // Claude uses a persistent stream-json process between prompts.
@@ -72,7 +72,7 @@ interface ClaudeResultEvent {
   type: "result";
   subtype: string;
   session_id?: unknown;
-  duration_ms: number;
+  duration_ms?: number;
   is_error: boolean;
   total_cost_usd?: number;
   modelUsage?: Record<string, ClaudeModelUsageEntry>;
@@ -82,12 +82,18 @@ type ClaudeEvent = ClaudeSystemEvent | ClaudeConversationResetEvent | ClaudeAssi
 
 const SESSION_ID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const SHUTDOWN_TIMEOUT_MS = 5_000;
+const TOKEN_FIELDS = [
+  ["input", "inputTokens"],
+  ["output", "outputTokens"],
+  ["cacheRead", "cacheReadInputTokens"],
+  ["cacheWrite", "cacheCreationInputTokens"],
+] as const;
 
 function isSessionId(id: unknown): id is string {
   return typeof id === "string" && id.length === 36 && SESSION_ID_PATTERN.test(id);
 }
 
-function startsNewCostLedger(version: unknown): boolean {
+function startsNewLedger(version: unknown): boolean {
   if (typeof version !== "string" || !/^\d+\.\d+\.\d+$/.test(version)) return false;
   const [major, minor, patch] = version.split(".").map(Number);
   // Headless resume started restoring saved cost and usage totals in 2.1.277.
@@ -95,6 +101,13 @@ function startsNewCostLedger(version: unknown): boolean {
 }
 
 class ClaudeShutdownTimeout extends Error {}
+
+export class ClaudeTurnError extends Error {
+  constructor(readonly stats: AgentEndStats) {
+    super("Claude Code reported a failed turn.");
+    this.name = "ClaudeTurnError";
+  }
+}
 
 interface ClaudeProcess {
   child: ChildProcess;
@@ -104,6 +117,7 @@ interface ClaudeProcess {
   initializedSessionId?: string;
   clearedSessionId?: string;
   resolvedModel?: string;
+  usageOffset?: UsageInfo;
   turnPending: boolean;
 }
 
@@ -121,6 +135,7 @@ export class ClaudeCodeProvider extends IAgentProvider {
   private _effort: string | null = null;
   private sessionId: string | null = null;
   private sessionCost = 0;
+  private sessionUsage: UsageInfo = {};
   private generation = 0;
   private sendQueue = Promise.resolve();
 
@@ -236,8 +251,7 @@ export class ClaudeCodeProvider extends IAgentProvider {
       // Do not resume a transcript that another process may still be writing.
     }
     if (!terminated || active.turnPending) {
-      this.sessionId = null;
-      this.sessionCost = 0;
+      this.updateSessionId(null);
     }
     // No agent_start was emitted for this prompt; reject it without emitting error.
     throw new ClaudeShutdownTimeout("Claude Code timed out while applying model settings. Retry your prompt.");
@@ -297,8 +311,7 @@ export class ClaudeCodeProvider extends IAgentProvider {
   override resetSession(): void {
     const child = this.active?.child;
     this.active = null;
-    this.sessionId = null;
-    this.sessionCost = 0;
+    this.updateSessionId(null);
     this.generation++;
     this.sendQueue = Promise.resolve();
     child?.stdin?.destroy();
@@ -311,9 +324,34 @@ export class ClaudeCodeProvider extends IAgentProvider {
     this.emit("error", error);
   }
 
-  private updateSessionId(sessionId: string): void {
-    if (this.sessionId !== sessionId) this.sessionCost = 0;
+  private updateSessionId(sessionId: string | null): void {
+    if (sessionId === null || this.sessionId !== sessionId) {
+      this.sessionCost = 0;
+      this.sessionUsage = {};
+      if (this.active) this.active.usageOffset = undefined;
+    }
     this.sessionId = sessionId;
+  }
+
+  private updateUsage(active: ClaudeProcess, entries: ClaudeModelUsageEntry[]): UsageInfo | undefined {
+    const usage: UsageInfo = {};
+    for (const [key, field] of TOKEN_FIELDS) {
+      const total = entries.reduce<number | undefined>((count, entry) => {
+        const value = entry[field];
+        return typeof value === "number" && Number.isFinite(value) && value >= 0 ? (count ?? 0) + value : count;
+      }, undefined);
+      if (total !== undefined) usage[key] = total + (active.usageOffset?.[key] ?? 0);
+    }
+    if (!Object.keys(usage).length) return undefined;
+    // Partial results only replace counters the CLI reported.
+    const totals = { ...this.sessionUsage, ...usage };
+    this.sessionUsage = totals;
+    return {
+      input: totals.input ?? 0,
+      output: totals.output ?? 0,
+      cacheRead: totals.cacheRead ?? 0,
+      cacheWrite: totals.cacheWrite ?? 0,
+    };
   }
 
   private parseLine(active: ClaudeProcess, line: string): void {
@@ -330,7 +368,11 @@ export class ClaudeCodeProvider extends IAgentProvider {
         if (event.subtype === "init" && isSessionId(event.session_id) &&
             active.initializedSessionId !== event.session_id && active.clearedSessionId !== event.session_id &&
             typeof event.model === "string" && event.model.trim()) {
-          if (!active.initializedSessionId && startsNewCostLedger(event.claude_code_version)) this.sessionCost = 0;
+          if (!active.initializedSessionId && startsNewLedger(event.claude_code_version)) {
+            this.sessionCost = 0;
+            // Old CLIs report only this process's usage, even for a resumed session.
+            if (this.sessionId === event.session_id) active.usageOffset = this.sessionUsage;
+          }
           active.initializedSessionId = event.session_id;
           active.resolvedModel = event.model;
           this.updateSessionId(event.session_id);
@@ -342,10 +384,7 @@ export class ClaudeCodeProvider extends IAgentProvider {
         // A conversation ID is not a CLI session ID. Wait for init or result to name the new session.
         if (isSessionId(event.session_id) && typeof event.new_conversation_id === "string" && event.new_conversation_id) {
           active.clearedSessionId = event.session_id;
-          if (this.sessionId === event.session_id) {
-            this.sessionId = null;
-            this.sessionCost = 0;
-          }
+          if (this.sessionId === event.session_id) this.updateSessionId(null);
         }
         break;
 
@@ -392,11 +431,6 @@ export class ClaudeCodeProvider extends IAgentProvider {
         const sessionId = event.session_id;
         const cleared = isSessionId(sessionId) && sessionId === active.clearedSessionId;
         if (isSessionId(sessionId) && !cleared) this.updateSessionId(sessionId);
-        if (event.is_error === true || event.subtype !== "success") {
-          this.failTurn(active, new Error("Claude Code reported a failed turn."));
-          break;
-        }
-        active.turnPending = false;
         // Claude reports cumulative cost. A cleared session's old ledger is no longer relevant.
         let costUsd: number | undefined;
         const total = event.total_cost_usd;
@@ -408,21 +442,18 @@ export class ClaudeCodeProvider extends IAgentProvider {
         const entries = Object.values(models).filter(entry => entry && typeof entry === "object");
         const current = models[active.resolvedModel ?? ""] ?? models[active.model ?? ""]
           ?? (entries.length === 1 ? entries[0] : undefined);
-        const sum = (key: keyof ClaudeModelUsageEntry) => entries.reduce((count, entry) => {
-          const value = entry[key];
-          return typeof value === "number" && Number.isFinite(value) && value >= 0 ? count + value : count;
-        }, 0);
-        this.emit("agent_end", {
-          durationMs: event.duration_ms,
+        const stats: AgentEndStats = {
+          durationMs: event.duration_ms ?? 0,
           costUsd,
-          usage: entries.length ? {
-            input: sum("inputTokens"),
-            output: sum("outputTokens"),
-            cacheRead: sum("cacheReadInputTokens"),
-            cacheWrite: sum("cacheCreationInputTokens"),
-          } : undefined,
+          usage: cleared ? undefined : this.updateUsage(active, entries),
           contextWindow: current?.contextWindow,
-        });
+        };
+        if (event.is_error === true || event.subtype !== "success") {
+          this.failTurn(active, new ClaudeTurnError(stats));
+        } else {
+          active.turnPending = false;
+          this.emit("agent_end", stats);
+        }
         break;
       }
     }

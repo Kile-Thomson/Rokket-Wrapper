@@ -67,6 +67,27 @@ afterEach(async () => {
 });
 
 describe("prompt blocking through the webview", () => {
+  it("allows an immediate retry when the turn fails and the process stays running", async () => {
+    const { state } = await import("../state");
+    receive({ type: "state", data: { model, isStreaming: false, promptBlock: null, restoreActive: false } });
+    receive({ type: "process_status", status: "running" });
+    input().value = "First prompt";
+    clickSend();
+    receive({ type: "prompt_accepted", promptId: lastPromptId() });
+    receive({ type: "agent_start" });
+    receive({ type: "error", message: "Unrelated warning" });
+    expect(state.isStreaming).toBe(true);
+    receive({ type: "error", message: "Claude Code reported a failed turn.", turnFailed: true });
+    expect(state.isStreaming).toBe(false);
+    expect(state.currentTurn).toBeNull();
+    expect(state.processStatus).toBe("running");
+    expect(document.body.textContent).toContain("Claude Code reported a failed turn.");
+    input().value = "Try again";
+    clickSend();
+    expect(prompts().map(msg => msg.type)).toEqual(["prompt", "prompt"]);
+    expect(postMessage).not.toHaveBeenCalledWith({ type: "interrupt" });
+  });
+
   it("uses only fresh message_end and session_stats to calculate context and token deltas after New", async () => {
     const { state } = await import("../state");
     const { getLastMessageUsage } = await import("../message-handler");

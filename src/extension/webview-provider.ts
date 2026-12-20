@@ -5,15 +5,15 @@ import type { Effort } from "../shared/types";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
-import { ClaudeCodeProvider } from "./provider/ClaudeCodeProvider";
+import { ClaudeCodeProvider, ClaudeTurnError } from "./provider/ClaudeCodeProvider";
 import { CodexProvider } from "./provider/CodexProvider";
-import type { IAgentProvider } from "./provider/IAgentProvider";
+import type { AgentEndStats, IAgentProvider } from "./provider/IAgentProvider";
 
 import type { ExtensionToWebviewMessage, PromptBlockReason } from "../shared/types";
 import { TopicManager, type TopicManagerLogger } from "./telegram/topicManager";
 import { TelegramApi, redactToken, TelegramNotForumError } from "./telegram/api";
 import { loadTelegramConfig } from "./telegram/config";
-import { TelegramBridge } from "./telegram/bridge";
+import { TelegramBridge, type BridgeImage } from "./telegram/bridge";
 import { TranscriptionError } from "./openai/transcribe";
 import { transcribeWithProvider, validateApiKey, type TranscriptionProvider } from "./transcription/providers";
 import { getTranscriptionApiKey, setTranscriptionApiKey, getVoiceProvider, getAzureRegion } from "./transcription/config";
@@ -41,6 +41,7 @@ interface RestoreState {
 
 interface PromptPreparation {
   unadmittedPromptId?: string;
+  onStart?: () => void;
 }
 
 interface SessionState {
@@ -58,6 +59,7 @@ interface SessionState {
   accumulatedCost: number;
   costEpoch?: string;
   messageHandlerDisposable: vscode.Disposable | null;
+  replaySidebarOnReady?: boolean;
   launchPromise: Promise<boolean> | null;
   selectedModel: string | null;
   selectedBackend: "claude-code" | "codex";
@@ -220,6 +222,8 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
   private tempDir: string | null = null;
   private topicManager: TopicManager | null = null;
   private bridge: TelegramBridge | null = null;
+  private disposed = false;
+  private disposal?: Promise<void>;
   private recorder = new AudioRecorder();
   private history!: ConversationHistory;
   private resolvedExtensionVersion: string | null = null;
@@ -238,10 +242,12 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
   // ----------------------------------------------------------------
 
   private async getOrCreateTopicManager(): Promise<TopicManager> {
+    if (this.disposed) throw new Error("Telegram host is disposed.");
     if (this.topicManager) return this.topicManager;
 
     const config = vscode.workspace.getConfiguration("rokketWrapper");
     const telegramConfig = await loadTelegramConfig(this.context.secrets, config);
+    if (this.disposed) throw new Error("Telegram host is disposed.");
     if (!telegramConfig) {
       throw new Error("Telegram not configured. Run Telegram Setup first.");
     }
@@ -275,6 +281,8 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
       info: (msg: string) => this.output.appendLine(`[telegram-bridge] ${msg}`),
       warn: (msg: string) => this.output.appendLine(`[telegram-bridge] WARN: ${msg}`),
     };
+    // The bridge announces the route immediately before calling client.prompt.
+    const linkedInbound = new WeakSet<SessionState>();
     this.bridge = new TelegramBridge(
       api,
       this.topicManager,
@@ -285,15 +293,21 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
           // Preserve the conversation and restore gate while the bridge waits for reattachment.
           client: s.webview && (s.provider || s.launchOnTelegram) ? {
             abort: () => this.abortSession(s, sessionId),
-            prompt: (message: string, images?: import("./telegram/bridge").BridgeImage[]) =>
-              this.withPromptPreparation(sessionId, async isCurrent => {
+            prompt: (message: string, images?: BridgeImage[]) => {
+              const linked = linkedInbound.delete(s);
+              return this.withPromptPreparation(sessionId, async (isCurrent, preparation) => {
                 if ((s.launchPromise || !s.provider) && !await this.launchProvider(sessionId, s.workingDir)) {
                   throw new Error("Provider did not start.");
                 }
                 if (!isCurrent() || !s.provider) throw new Error("Telegram prompt was canceled.");
+                if (linked) preparation.onStart = () => {
+                  this.retainUserPrompt(s, message);
+                  this.postToWebview(s.webview, { type: "telegram_user_message", text: message, images });
+                };
                 await this.promptProvider(s, message, images);
                 if (!isCurrent()) throw new Error("Telegram prompt was canceled.");
-              }, { telegram: true }),
+              }, { telegram: true });
+            },
           } : null,
           isStreaming: s.isStreaming || s.pendingPrompt !== null,
           conversation: s.deliveryEpoch,
@@ -307,6 +321,7 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
         const cfg = vscode.workspace.getConfiguration("rokketWrapper");
         const provider = getVoiceProvider(cfg);
         const apiKey = await getTranscriptionApiKey(this.context.secrets, provider);
+        if (this.disposed) throw new TranscriptionError("Telegram host is disposed.");
         if (!apiKey) throw new TranscriptionError(`No API key set for voice provider "${provider}"`);
         const azureRegion = getAzureRegion(cfg);
         return transcribeWithProvider({ provider, apiKey, azureRegion }, audioBuffer, "voice.ogg");
@@ -320,19 +335,11 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
     this.bridge.setOnLaunchRequest(async (folderPath) => {
       await this.handleTelegramLaunch(folderPath);
     });
-    this.bridge.setOnInboundMessage((sessionId, text, images, opts) => {
-      // General-topic messages are routed to the leader session but not mirrored
-      // into its webview transcript (they aren't part of that conversation's view).
-      if (opts?.isGeneralTopic) return;
+    this.bridge.setOnInboundMessage((sessionId, _text, _images, opts) => {
       const session = this.sessions.get(sessionId);
-      const webview = session?.webview;
-      if (webview) {
-        this.postToWebview(webview, {
-          type: "telegram_user_message",
-          text,
-          images: images?.map(img => ({ type: "image" as const, data: img.data, mimeType: img.mimeType })),
-        });
-      }
+      if (!session) return;
+      if (opts?.isGeneralTopic) linkedInbound.delete(session);
+      else linkedInbound.add(session);
     });
     this.bridge.setOnRestartRequest(async (sessionId) => {
       const session = this.sessions.get(sessionId);
@@ -340,6 +347,7 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
       if (!session.launchPromise && session.provider && session.selectedBackend === "codex") {
         // Codex starts a new process for every prompt; abort without discarding its thread.
         await this.abortSession(session, sessionId);
+        if (this.disposed) return false;
         this.markProviderRunning(session);
         return true;
       }
@@ -350,20 +358,24 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
   }
 
   async handleTelegramSyncToggle(sessionId: string, webview: vscode.Webview): Promise<void> {
+    if (this.disposed) return;
     let tm: TopicManager;
     try {
       tm = await this.getOrCreateTopicManager();
     } catch (err: unknown) {
+      if (this.disposed) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.output.appendLine(`[telegram-sync] Config error: ${msg}`);
       vscode.window.showInformationMessage(msg);
       return;
     }
 
+    if (this.disposed) return;
     const existing = tm.getTopicForSession(sessionId);
     try {
       if (existing !== undefined) {
         await tm.syncOff(sessionId);
+        if (this.disposed) return;
         this.postToWebview(webview, { type: "state", data: { telegramSyncActive: false } } as any);
         this.output.appendLine(`[telegram-sync] Sync off for session ${sessionId}`);
         if (this.bridge) {
@@ -379,6 +391,7 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
       } else {
         const folderName = vscode.workspace.workspaceFolders?.[0]?.name ?? "Untitled";
         await tm.syncOn(sessionId, folderName);
+        if (this.disposed) return;
         this.postToWebview(webview, { type: "state", data: { telegramSyncActive: true } } as any);
         this.output.appendLine(`[telegram-sync] Sync on for session ${sessionId}`);
         if (this.bridge) {
@@ -390,6 +403,7 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
         }
       }
     } catch (err: unknown) {
+      if (this.disposed) return;
       if (err instanceof TelegramNotForumError) {
         this.output.appendLine(
           "[telegram-sync] Group is not a forum — Topics not enabled; prompting user to enable Topics",
@@ -403,6 +417,7 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
       const msg = err instanceof Error ? err.message : String(err);
       const config = vscode.workspace.getConfiguration("rokketWrapper");
       const telegramConfig = await loadTelegramConfig(this.context.secrets, config);
+      if (this.disposed) return;
       const redacted = telegramConfig ? redactToken(msg, telegramConfig.botToken) : msg;
       this.output.appendLine(`[telegram-sync] Error: ${redacted}`);
     }
@@ -426,6 +441,7 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
    * session auto-enables Telegram sync once its agent boots.
    */
   private async handleTelegramLaunch(folderPath: string): Promise<void> {
+    if (this.disposed) return;
     const resolved =
       folderPath === "~"
         ? os.homedir()
@@ -437,8 +453,16 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
       throw new Error(`Folder not found: ${resolved}`);
     }
 
-    const pending = { folderPath: resolved, timestamp: Date.now() };
-    await this.context.globalState.update(RokketWrapperWebviewProvider.PENDING_LAUNCH_KEY, pending);
+    const pending = { folderPath: resolved, timestamp: Date.now(), id: generateConversationId() };
+    const key = RokketWrapperWebviewProvider.PENDING_LAUNCH_KEY;
+    await this.context.globalState.update(key, pending);
+    if (this.disposed) {
+      const current = this.context.globalState.get<typeof pending>(key);
+      if (current?.id === pending.id) {
+        await this.context.globalState.update(key, undefined);
+      }
+      return;
+    }
     this.output.appendLine(`[telegram-launch] Pending launch written for ${resolved}`);
 
     const uri = vscode.Uri.file(resolved);
@@ -451,6 +475,7 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
    * topic appears for the launched project. No-op when no flag is pending.
    */
   async checkPendingTelegramLaunch(webview: vscode.Webview, sessionId: string): Promise<void> {
+    if (this.disposed) return;
     const pending = this.context.globalState.get<{ folderPath: string; timestamp: number }>(
       RokketWrapperWebviewProvider.PENDING_LAUNCH_KEY,
     );
@@ -471,6 +496,7 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
     if (normalize(currentFolder) !== normalize(pending.folderPath)) return;
 
     await this.context.globalState.update(RokketWrapperWebviewProvider.PENDING_LAUNCH_KEY, undefined);
+    if (this.disposed) return;
     this.output.appendLine(`[telegram-launch] Auto-syncing for launched folder ${currentFolder}`);
     await this.handleTelegramSyncToggle(sessionId, webview);
   }
@@ -626,6 +652,7 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
     const sessionId = existing ? previousId : `sidebar-${++this.sessionCounter}`;
     this.sidebarSessionId = sessionId;
     const session = this.getSession(sessionId);
+    session.replaySidebarOnReady = existing;
     if (existing) this.output.appendLine(`[${sessionId}] Sidebar re-resolved; reusing existing session`);
 
     webviewView.webview.options = {
@@ -645,10 +672,6 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
       session.messageHandlerDisposable?.dispose();
       session.messageHandlerDisposable = null;
     });
-    // The HTML rebuild above wipes any rendered live-workflow cards. Replay the
-    // last snapshot of each tracked run into the fresh webview so in-flight and
-    // completed cards survive a sidebar hide/show.
-    session.workflowFsWatcher?.rebindWebview(workflowPostTarget(session));
   }
 
   openInTab(): void {
@@ -744,6 +767,8 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
         session.provider = null;
         session.activeModel = null;
         void provider.stop().catch(() => {});
+        session.workflowFsWatcher?.onProcessExit();
+        session.workflowFsWatcher = null;
       }
     }
     this.postPromptBlock(session);
@@ -815,6 +840,16 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
     await provider.prompt(text, images);
   }
 
+  private retainUserPrompt(session: SessionState, text: string): void {
+    if (!session.conversationId) {
+      session.conversationId = generateConversationId();
+      session.conversationMessages = [];
+      session.currentAssistantText = "";
+    }
+    session.conversationMessages.push({ role: "user", text, timestamp: Date.now() });
+    session.lastUserMessage = text;
+  }
+
   private reportProviderFailure(session: SessionState, sessionId: string, err: unknown, phase: "start" | "prompt"): void {
     if (session.providerFailed) return;
     session.providerFailed = true;
@@ -826,7 +861,7 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
     session.currentAssistantText = "";
     session.lastUserMessage = null;
     this.emitStatus({ isStreaming: false });
-    this.bridge?.clearStreamingState(sessionId);
+    this.bridge?.handleTurnFailure(sessionId);
     if (!session.provider) {
       session.workflowFsWatcher?.onProcessExit();
       session.workflowFsWatcher = null;
@@ -855,6 +890,7 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
   }
 
   private launchProvider(sessionId: string, cwd?: string, restore?: RestoreState): Promise<boolean> {
+    if (this.disposed) return Promise.resolve(false);
     const session = this.getSession(sessionId);
     const existing = session.launchPromise;
     if (existing) return existing;
@@ -879,7 +915,8 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
       if (this.sessions.get(sessionId)?.provider !== provider) return;
       const session = this.getSession(sessionId);
       session.activeModel = info.model;
-      const resolved = this.modelInfo(session, info.model);
+      // Claude can report the base model for a selected alias or [1m] row.
+      const resolved = agentBackend === "claude-code" ? this.modelInfo(session) : this.modelInfo(session, info.model);
       this.postTurnPacket(session, {
         type: "state",
         data: { model: resolved },
@@ -890,6 +927,11 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
       if (this.sessions.get(sessionId)?.provider !== provider) return;
       const session = this.getSession(sessionId);
       session.isStreaming = true;
+      // Do not mirror or retain an inbound prompt that failed during preparation.
+      const preparation = session.pendingPrompt;
+      const onStart = preparation?.onStart;
+      if (preparation) preparation.onStart = undefined;
+      onStart?.();
       this.emitStatus({ isStreaming: true });
       this.postTurnPacket(session, { type: "agent_start" });
     });
@@ -943,40 +985,12 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
       this.bridge?.handleToolEnd(result.id, result.isError, 0);
     });
 
-    provider.on("agent_end", (stats: { durationMs: number; costUsd?: number; usage?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; reasoningOutput?: number }; contextWindow?: number }) => {
+    provider.on("agent_end", (stats: AgentEndStats) => {
       if (this.sessions.get(sessionId)?.provider !== provider) return;
       const session = this.getSession(sessionId);
-      session.isStreaming = false;
-      if (stats.costUsd !== undefined) {
-        session.accumulatedCost += stats.costUsd;
-      }
-      this.emitStatus({ isStreaming: false, cost: session.accumulatedCost });
-
-      if (stats.contextWindow) {
-        this.postTurnPacket(session, {
-          type: "session_stats",
-          data: { contextWindow: stats.contextWindow },
-        });
-      }
-
-      if (stats.usage || stats.costUsd !== undefined) {
-        this.postTurnPacket(session, {
-          type: "cost_update",
-          runId: sessionId,
-          turnCost: stats.costUsd ?? 0,
-          cumulativeCost: session.accumulatedCost,
-          tokens: {
-            input: stats.usage?.input ?? 0,
-            output: stats.usage?.output ?? 0,
-            cacheRead: stats.usage?.cacheRead ?? 0,
-            cacheWrite: stats.usage?.cacheWrite ?? 0,
-            reasoningOutput: stats.usage?.reasoningOutput,
-          },
-        } satisfies Extract<ExtensionToWebviewMessage, { type: "cost_update" }>);
-      }
-
+      this.reportTurnStats(session, sessionId, stats);
       this.postTurnPacket(session, { type: "agent_end", durationMs: stats.durationMs, costUsd: stats.costUsd });
-      this.bridge?.handleAgentEnd(sessionId);
+      this.bridge?.handleAgentEnd(sessionId, session.currentAssistantText);
       if (session.restore?.provider === provider) {
         session.restore.completed = true;
         if (!session.pendingPrompt) this.finishSessionRestore(session, true);
@@ -1000,6 +1014,17 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
     provider.on("error", (err: Error) => {
       const session = this.sessions.get(sessionId);
       if (session?.provider !== provider || session.providerFailed) return;
+      if (err instanceof ClaudeTurnError) {
+        session.currentAssistantText = "";
+        session.lastUserMessage = null;
+        this.reportTurnStats(session, sessionId, err.stats);
+        if (session.restore?.provider === provider) this.finishSessionRestore(session, false);
+        this.bridge?.handleTurnFailure(sessionId);
+        this.postTurnPacket(session, {
+          type: "error", message: err.message, turnFailed: true,
+        } satisfies Extract<ExtensionToWebviewMessage, { type: "error" }>);
+        return;
+      }
       // Codex.stop() cancels only the current process. Keep the instance and its thread ID.
       if (session.restore?.provider !== provider) {
         if (agentBackend !== "codex") session.provider = null;
@@ -1007,6 +1032,34 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
       }
       this.reportProviderFailure(session, sessionId, err, "prompt");
     });
+  }
+
+  private reportTurnStats(session: SessionState, sessionId: string, stats: AgentEndStats): void {
+    session.isStreaming = false;
+    session.accumulatedCost += stats.costUsd ?? 0;
+    this.emitStatus({ isStreaming: false, cost: session.accumulatedCost });
+
+    if (stats.contextWindow) {
+      this.postTurnPacket(session, { type: "session_stats", data: { contextWindow: stats.contextWindow } });
+    }
+
+    const { usage } = stats;
+    if (usage || stats.costUsd !== undefined) {
+      this.postTurnPacket(session, {
+        type: "cost_update",
+        runId: sessionId,
+        turnCost: stats.costUsd ?? 0,
+        cumulativeCost: session.accumulatedCost,
+        ...(usage ? {} : { usageUnavailable: true }),
+        tokens: {
+          input: usage?.input ?? 0,
+          output: usage?.output ?? 0,
+          cacheRead: usage?.cacheRead ?? 0,
+          cacheWrite: usage?.cacheWrite ?? 0,
+          reasoningOutput: usage?.reasoningOutput,
+        },
+      } satisfies Extract<ExtensionToWebviewMessage, { type: "cost_update" }>);
+    }
   }
 
   private async _doLaunchProvider(sessionId: string, cwd: string | undefined, isCurrent: () => boolean, restore?: RestoreState): Promise<boolean> {
@@ -1096,6 +1149,7 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
   }
 
   private async handleWebviewMessage(webview: vscode.Webview, sessionId: string, msg: Record<string, unknown>): Promise<void> {
+    if (this.disposed) return;
     switch (msg.type) {
       case "ready": {
         this.postToWebview(webview, {
@@ -1106,6 +1160,25 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
         } as ExtensionToWebviewMessage);
         this.checkWhatsNew(webview).catch(() => {});
         const readySession = this.getSession(sessionId);
+        if (readySession.replaySidebarOnReady) {
+          readySession.replaySidebarOnReady = false;
+          // Replay before discovery yields. A later snapshot would replace live entries.
+          if (readySession.conversationId) {
+            this.postConversation(readySession);
+            if (readySession.isStreaming) {
+              // The transcript replaces the renderer's current turn. Recreate it before any deltas.
+              this.postTurnPacket(readySession, { type: "agent_start" });
+              if (readySession.currentAssistantText) {
+                this.postTurnPacket(readySession, {
+                  type: "message_update",
+                  assistantMessageEvent: { type: "text_delta", delta: readySession.currentAssistantText },
+                });
+              }
+            }
+          }
+          // session_switched clears the workflow cards along with the transcript.
+          readySession.workflowFsWatcher?.rebindWebview(workflowPostTarget(readySession));
+        }
         // A reattached view must be able to interrupt even while catalog discovery is pending.
         if (readySession.restoreReady) this.postPromptBlock(readySession);
         const models = await this.loadModels(readySession);
@@ -1161,16 +1234,10 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
             preparation.unadmittedPromptId = undefined;
             this.postToWebview(webview, { type: "prompt_accepted", promptId } satisfies ExtensionToWebviewMessage);
           }
+          // Retain the admitted prompt even if the sidebar reattaches during provider launch.
+          this.retainUserPrompt(session, text);
           if ((session.launchPromise || !session.provider) && !await this.launchProvider(sessionId)) return;
           if (!isCurrent() || !session.provider) return;
-
-          if (!session.conversationId) {
-            session.conversationId = generateConversationId();
-            session.conversationMessages = [];
-            session.currentAssistantText = "";
-          }
-          session.conversationMessages.push({ role: "user", text, timestamp: Date.now() });
-          session.lastUserMessage = text;
           await this.promptProvider(session, text, images);
         }, { local: { promptId } });
         break;
@@ -1398,23 +1465,7 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
           session.conversationId = record.id;
           session.conversationMessages = [...record.messages];
           this.resetConversationCost(session);
-          this.postToWebview(session.webview, {
-            type: "session_switched",
-            state: {
-              model: this.modelInfo(session),
-              isStreaming: false,
-              isCompacting: false,
-              sessionId: record.id,
-              sessionName: record.title,
-              messageCount: record.messages.length,
-              autoCompactionEnabled: false,
-              thinkingLevel: session.selectedEffort ?? "off",
-              sessionFile: null,
-              promptBlock: "restore",
-              restoreActive: true,
-            },
-            messages: record.messages.map(m => ({ role: m.role, content: m.text, timestamp: m.timestamp })),
-          });
+          this.postConversation(session, record.title);
 
           if (session.restore && await this.launchProvider(sessionId, undefined, session.restore) && isCurrent()) {
             await this.promptProvider(session, this.history.buildSummaryPrompt(record));
@@ -1489,6 +1540,26 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
   // ----------------------------------------------------------------
   // Utility
   // ----------------------------------------------------------------
+
+  private postConversation(session: SessionState, title?: string): void {
+    this.postToWebview(session.webview, {
+      type: "session_switched",
+      state: {
+        model: this.modelInfo(session),
+        isStreaming: session.isStreaming,
+        isCompacting: false,
+        sessionId: session.conversationId,
+        sessionName: title,
+        messageCount: session.conversationMessages.length,
+        autoCompactionEnabled: false,
+        thinkingLevel: session.selectedEffort ?? "off",
+        sessionFile: null,
+        promptBlock: promptBlock(session),
+        restoreActive: session.restore !== null,
+      },
+      messages: session.conversationMessages.map(m => ({ role: m.role, content: m.text, timestamp: m.timestamp })),
+    } satisfies Extract<ExtensionToWebviewMessage, { type: "session_switched" }>);
+  }
 
   private async persistConversation(session: SessionState): Promise<void> {
     if (!session.conversationId || session.conversationMessages.length === 0) return;
@@ -1606,26 +1677,36 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
     }
   }
 
-  async disposeAsync(): Promise<void> {
+  disposeAsync(): Promise<void> {
+    return this.disposal ??= this.disposeHost();
+  }
+
+  private async disposeHost(): Promise<void> {
+    this.disposed = true;
+    this.bridge?.dispose();
+    this.bridge = null;
     this.sidebarViewDisposable?.dispose();
     this.sidebarViewDisposable = undefined;
     this.webviewView = undefined;
-    this.bridge?.stopPolling();
+    // Cancel provider-side preparation before waiting on Telegram topic cleanup.
+    for (const session of this.sessions.values()) {
+      cleanupSessionState(session);
+      session.panel?.dispose();
+    }
+    this.sessions.clear();
     if (this.topicManager) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         await Promise.race([
           this.topicManager.disposeAll(),
-          new Promise<void>((_, reject) => setTimeout(() => reject(new Error("disposeAll timed out")), 4000)),
+          new Promise<void>((_, reject) => { timer = setTimeout(() => reject(new Error("disposeAll timed out")), 4000); }),
         ]);
       } catch (err) {
         this.output.appendLine(`[telegram-sync] dispose error: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        clearTimeout(timer);
       }
     }
-    for (const [, session] of this.sessions) {
-      cleanupSessionState(session);
-      if (session.panel) session.panel.dispose();
-    }
-    this.sessions.clear();
     this.output.dispose();
     this.cleanupTempFiles();
   }

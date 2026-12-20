@@ -6,6 +6,8 @@ import type {
   ExtensionToWebviewMessage,
   WebviewToExtensionMessage,
   ProcessStatus,
+  PromptBlockReason,
+  StreamDelta,
 } from "../shared/types";
 import {
   escapeHtml,
@@ -36,6 +38,8 @@ import * as fileHandling from "./file-handling";
 import * as workflowLive from "./workflow-live";
 import { announceToScreenReader, createFocusTrap, restoreFocus } from "./a11y";
 import { registerTimeout } from "./dispose";
+import { persistAttachments } from "./persist-attachments";
+import { resetSendDebounce } from "./send-debounce";
 import { setChangelogHandlers, getChangelogTriggerEl, dismissChangelog } from "./keyboard";
 
 // ============================================================
@@ -58,13 +62,14 @@ let handleModelRouted: (oldModel: any, newModel: any) => void;
 let autoResize: () => void;
 
 // Per-turn usage from the most recent message_end or cost_update.
-let _lastMessageUsage: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; reasoningOutput?: number; cost?: { total?: number } } | null = null;
+let lastMessageUsage: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; reasoningOutput?: number; cost?: { total?: number } } | null = null;
 // Whether we've received cost_update events this session. When true, message_end
 // token accumulation is skipped to avoid double-counting (cost_update is authoritative).
 let hasCostUpdateSource = false;
 // Previous cumulative totals from cost_update — used to compute per-turn deltas.
 let prevCostTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
 let prevMessageEndUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+let trackedSessionStats = state.sessionStats;
 // Fallback context window sizes for well-known models when the backend doesn't
 // report contextWindow via model selection. Keyed by model ID substring match.
 // Order matters — first match wins, so put more specific patterns first.
@@ -125,6 +130,12 @@ function resolveContextWindow(): number {
 const toolEndQueue: Array<Record<string, any>> = [];
 let toolEndRafId: number | null = null;
 
+function discardToolEndQueue(): void {
+  if (toolEndRafId !== null) cancelAnimationFrame(toolEndRafId);
+  toolEndRafId = null;
+  toolEndQueue.length = 0;
+}
+
 /** Process one queued tool_execution_end per animation frame. */
 function processToolEndQueue(): void {
   toolEndRafId = null;
@@ -172,10 +183,16 @@ export interface MessageHandlerDeps {
 
 /** Reset per-session derived tracking state. Called on init, session switch, and process exit. */
 function resetDerivedSessionTracking(): void {
+  discardToolEndQueue();
+  trackedSessionStats = state.sessionStats;
   hasCostUpdateSource = false;
   prevCostTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
   prevMessageEndUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-  _lastMessageUsage = null;
+  lastMessageUsage = null;
+}
+
+export function getLastMessageUsage(): Readonly<NonNullable<typeof lastMessageUsage>> | null {
+  return lastMessageUsage;
 }
 
 export function init(deps: MessageHandlerDeps): void {
@@ -240,12 +257,105 @@ function updateSkillPills(): void {
 // Main message handler
 // ============================================================
 
+function getIndexedStreamBlock(delta: StreamDelta): unknown {
+  const content = delta.partial?.content;
+  const idx = delta.contentIndex;
+  if (Array.isArray(content) && typeof idx === "number" && idx >= 0 && idx < content.length) {
+    return content[idx];
+  }
+  return undefined;
+}
+
+function isStreamBlock(block: unknown): block is Record<string, unknown> {
+  return typeof block === "object" && block !== null;
+}
+
+let correlatedPrompts = false;
+let telegramTurn = false;
+
+function acknowledgeLegacyPrompt(): void {
+  // The ready snapshot identifies hosts that send explicit admission replies.
+  if (state.restoreActive === undefined && !correlatedPrompts && !telegramTurn && !state.promptBlock) {
+    state.pendingPromptDraft = undefined;
+  }
+}
+
+function clearPendingPromptFeedback(): void {
+  state.isPending = false;
+  renderer.clearPendingDots();
+  resetSendDebounce();
+}
+
+function setPromptBlock(reason: PromptBlockReason | null): void {
+  state.hasPromptState = true;
+  state.promptBlock = reason;
+  if (reason && state.isPending) clearPendingPromptFeedback();
+}
+
+function restoreRejectedPrompt(): void {
+  const draft = state.pendingPromptDraft;
+  if (!draft) return;
+  state.pendingPromptDraft = undefined;
+  if (state.isPending) clearPendingPromptFeedback();
+  else resetSendDebounce();
+
+  const { entry, text } = draft;
+  state.entries = state.entries.filter(item => item !== entry);
+  messagesContainer.querySelector(`[data-entry-id="${entry.id}"]`)?.remove();
+  if (!state.entries.length && !state.currentTurn) welcomeScreen.classList.remove("gsd-hidden");
+
+  const restore = () => {
+    if (text) {
+      promptInput.value = promptInput.value ? `${promptInput.value}\n\n${text}` : text;
+    }
+    for (const image of entry.images ?? []) {
+      if (!state.images.some(item => item.data === image.data && item.mimeType === image.mimeType)) state.images.push(image);
+    }
+    for (const file of entry.files ?? []) {
+      if (!state.files.some(item => item.path === file.path)) state.files.push(file);
+    }
+    persistAttachments();
+    fileHandling.renderImagePreviews();
+    fileHandling.renderFileChips();
+    autoResize();
+  };
+
+  if (promptInput.value || state.images.length || state.files.length) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "gsd-action-btn";
+    button.textContent = "Add unsent prompt to draft";
+    button.addEventListener("click", () => {
+      if (!button.isConnected) return;
+      restore();
+      button.remove();
+      promptInput.focus();
+    }, { once: true });
+    document.getElementById("rejectedDrafts")?.appendChild(button);
+  } else {
+    restore();
+  }
+}
+
+// These packets are emitted by a turn, not by ordinary state or settings updates.
+const turnPackets = new Set<ExtensionToWebviewMessage["type"]>([
+  "agent_start", "agent_end", "turn_start", "turn_end",
+  "message_start", "message_update", "message_end",
+  "tool_execution_start", "tool_execution_update", "tool_execution_end",
+  "auto_compaction_start", "auto_compaction_end", "auto_retry_start", "auto_retry_end",
+  "cost_update", "session_stats", "error", "process_exit", "process_status",
+]);
+
 function handleMessage(event: MessageEvent): void {
   const raw = event.data as Record<string, unknown>;
   if (!raw || !raw.type) return;
   const msg = raw as ExtensionToWebviewMessage;
 
   try {
+    // New Conversation replaces sessionStats locally without a host event.
+    if (trackedSessionStats !== state.sessionStats) resetDerivedSessionTracking();
+    if (state.costEpoch !== undefined && (turnPackets.has(msg.type) || raw.costEpoch !== undefined)
+      && raw.costEpoch !== state.costEpoch) return;
 
 
   switch (msg.type) {
@@ -270,15 +380,28 @@ function handleMessage(event: MessageEvent): void {
     case "state": {
       const data = msg.data;
       if (data) {
-        state.model = data.model || null;
+        if (data.restoreActive !== undefined) state.restoreActive = data.restoreActive;
+        if (data.restoreActive === false) sessionHistory.clearSwitching();
+        if (data.promptBlock !== undefined) {
+          setPromptBlock(data.promptBlock);
+        } else if ("model" in data && "isStreaming" in data) {
+          // Older hosts send these together in their ready snapshot.
+          state.hasPromptState = true;
+        }
+        if ("model" in data) {
+          if (state.model?.id !== data.model?.id || state.model?.provider !== data.model?.provider) {
+            delete state.sessionStats.contextWindow;
+          }
+          state.model = data.model ?? null;
+        }
         // Only update thinkingLevel if the backend actually reports it.
         // CC CLI omits this field — preserve whatever we already have.
         // Use `in` check so explicit null from backend clears the value.
         if ("thinkingLevel" in data) {
           state.thinkingLevel = data.thinkingLevel ?? null;
         }
-        state.isStreaming = data.isStreaming || false;
-        state.isCompacting = data.isCompacting || false;
+        if ("isStreaming" in data) state.isStreaming = data.isStreaming || false;
+        if ("isCompacting" in data) state.isCompacting = data.isCompacting || false;
         if (data.cwd) state.cwd = data.cwd;
         if (data.autoCompactionEnabled != null) {
           state.sessionStats.autoCompactionEnabled = data.autoCompactionEnabled;
@@ -307,7 +430,28 @@ function handleMessage(event: MessageEvent): void {
           }, 5000));
         }
         updateAllUI();
+        if ("model" in data || "thinkingLevel" in data) thinkingPicker.refresh();
       }
+      break;
+    }
+
+    case "prompt_accepted": {
+      correlatedPrompts = true;
+      if (msg.promptId === state.pendingPromptDraft?.promptId) state.pendingPromptDraft = undefined;
+      break;
+    }
+
+    case "prompt_blocked": {
+      if (msg.promptId !== undefined) {
+        correlatedPrompts = true;
+        if (msg.promptId !== state.pendingPromptDraft?.promptId) break;
+      } else if (state.costEpoch !== undefined && (correlatedPrompts || state.restoreActive !== undefined)) {
+        // An uncorrelated response from before a reset cannot affect a new prompt.
+        break;
+      }
+      if (msg.reason !== "busy") setPromptBlock(msg.reason);
+      restoreRejectedPrompt();
+      updateInputUI();
       break;
     }
 
@@ -342,7 +486,6 @@ function handleMessage(event: MessageEvent): void {
       if (data.status === "running" && prevStatus !== "running") {
         // Reset streaming state — if we're freshly running, we can't be streaming
         state.isStreaming = false;
-        state.isPending = false;
         state.isCompacting = false;
         state.lastExitDetail = null;
         state.commandsLoaded = false;
@@ -404,6 +547,10 @@ function handleMessage(event: MessageEvent): void {
     }
 
     case "agent_start": {
+      acknowledgeLegacyPrompt();
+      // An unrelated turn must not adopt the optimistic prompt's spinner.
+      if (state.pendingPromptDraft && state.isPending) clearPendingPromptFeedback();
+      state.isPending = false;
       if (uiDialogs.hasPending()) {
         uiDialogs.expireAllPending("New turn started");
       }
@@ -435,8 +582,10 @@ function handleMessage(event: MessageEvent): void {
     }
 
     case "agent_end": {
+      acknowledgeLegacyPrompt();
+      telegramTurn = false;
+      if (state.isPending && !state.pendingPromptDraft) clearPendingPromptFeedback();
       state.isStreaming = false;
-      state.isPending = false;
       announceToScreenReader("Response complete.");
       state.processHealth = "responsive";
       // Flush any pending staggered tool-end renders before finalizing the turn
@@ -478,14 +627,13 @@ function handleMessage(event: MessageEvent): void {
       // or is queued for the next tool boundary. Either way, "Redirecting
       // agent..." is no longer accurate once new content is flowing.
       document.querySelectorAll(".gsd-steer-note").forEach((el) => el.remove());
-      _lastMessageUsage = null;
+      lastMessageUsage = null;
       break;
     }
 
     case "message_update": {
       if (!state.currentTurn) break;
-      const data = msg as any;
-      const delta = data.assistantMessageEvent;
+      const delta = msg.assistantMessageEvent;
 
       if (delta) {
         if (delta.type === "text_delta" && delta.delta) {
@@ -510,46 +658,29 @@ function handleMessage(event: MessageEvent): void {
         } else if (delta.type === "server_tool_use") {
           // Anthropic server-side tool (e.g. native web search, code execution).
           // These arrive as content blocks, not through tool_execution_start/end.
-          const partial = delta.partial;
-          const content = partial?.content;
-          const idx = delta.contentIndex;
-          if (Array.isArray(content) && typeof idx === "number" && idx >= 0 && idx < content.length) {
-            const block = content[idx];
-            if (block && block.type === "serverToolUse") {
-              renderer.appendServerToolSegment(block.id, block.name, block.input);
-            }
+          const block = getIndexedStreamBlock(delta);
+          if (isStreamBlock(block) && block.type === "serverToolUse" &&
+              typeof block.id === "string" && typeof block.name === "string") {
+            renderer.appendServerToolSegment(block.id, block.name, block.input);
           }
         } else if (delta.type === "web_search_result") {
           // Result from Anthropic's server-side web search tool.
           // Find the matching server_tool segment and update it with results.
-          const partial = delta.partial;
-          const content = partial?.content;
-          const idx = delta.contentIndex;
-          if (Array.isArray(content) && typeof idx === "number" && idx >= 0 && idx < content.length) {
-            const block = content[idx];
-            if (block && block.type === "webSearchResult") {
-              renderer.completeServerToolSegment(block.toolUseId, block.content);
-            }
+          const block = getIndexedStreamBlock(delta);
+          if (isStreamBlock(block) && block.type === "webSearchResult" && typeof block.toolUseId === "string") {
+            renderer.completeServerToolSegment(block.toolUseId, block.content);
           }
         } else if (delta.type === "toolcall_start") {
           // Tool call streaming — render a spinner immediately so the user
           // sees the tool appear while the LLM is still generating arguments.
-          const partial = delta.partial;
-          const content = partial?.content;
-          const idx = delta.contentIndex;
           // Try content[idx] first, then delta.toolCall as fallback — some
           // backends provide the tool block directly rather than via content array.
-          let block: any = null;
-          if (Array.isArray(content) && typeof idx === "number" && idx >= 0 && idx < content.length) {
-            block = content[idx];
-          }
-          if (!block && delta.toolCall) {
-            block = delta.toolCall;
-          }
-          if (block) {
+          const block = getIndexedStreamBlock(delta) || delta.toolCall;
+          if (isStreamBlock(block)) {
             const isToolBlock = block.type === "toolCall" || block.type === "tool_use" || block.type === "tool-use";
-            if (isToolBlock && block.id && block.name) {
-              const turn = state.currentTurn!;
+            if (isToolBlock && typeof block.id === "string" && block.id &&
+                typeof block.name === "string" && block.name) {
+              const turn = state.currentTurn;
               if (!turn.toolCalls.has(block.id)) {
                 const tc: ToolCallState = {
                   id: block.id,
@@ -703,7 +834,7 @@ function handleMessage(event: MessageEvent): void {
 
         if ((endMsg as any).usage) {
           const u = (endMsg as any).usage as { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; cost?: { total?: number } };
-          _lastMessageUsage = u;
+          lastMessageUsage = u;
 
           // pi's claude-code-cli adapter exposes a `perCallUsage` field on the
           // assistant message carrying the *last* API call's usage snapshot
@@ -1093,11 +1224,12 @@ function handleMessage(event: MessageEvent): void {
 
     case "available_models": {
       const data = msg;
-      state.availableModels = (data.models || []).map((m: any) => ({
+      state.availableModels = (data.models || []).map(m => ({
         id: m.id,
         name: m.name || m.id,
         provider: m.provider,
         reasoning: m.reasoning || false,
+        effortLevels: m.effortLevels,
         contextWindow: m.contextWindow,
       }));
       state.modelsLoaded = true;
@@ -1118,6 +1250,7 @@ function handleMessage(event: MessageEvent): void {
       if (modelPicker.isVisible()) {
         modelPicker.render();
       }
+      thinkingPicker.refresh();
       break;
     }
 
@@ -1127,7 +1260,7 @@ function handleMessage(event: MessageEvent): void {
       updateHeaderUI();
       updateFooterUI();
       thinkingPicker.refresh();
-      toasts.show(`Thinking: ${state.thinkingLevel}`);
+      toasts.show(`Thinking: ${state.thinkingLevel === "off" ? "default" : state.thinkingLevel}`);
       break;
     }
 
@@ -1143,6 +1276,11 @@ function handleMessage(event: MessageEvent): void {
     }
 
     case "error": {
+      acknowledgeLegacyPrompt();
+      if (state.isPending && !state.pendingPromptDraft) {
+        clearPendingPromptFeedback();
+        updateInputUI();
+      }
       const data = msg;
       // Clear steer note — if the steer RPC failed, the "Redirecting agent..."
       // indicator would otherwise stay forever since no agent_start will follow.
@@ -1152,11 +1290,15 @@ function handleMessage(event: MessageEvent): void {
     }
 
     case "process_exit": {
+      acknowledgeLegacyPrompt();
+      telegramTurn = false;
+      if (state.isPending && !state.pendingPromptDraft) clearPendingPromptFeedback();
       const data = msg;
       state.isStreaming = false;
       state.isCompacting = false;
       state.isRetrying = false;
       state.processHealth = "responsive";
+      if (state.currentTurn) renderer.finalizeCurrentTurn();
       state.currentTurn = null;
       // Clear steer note — process is gone, the steer won't be delivered
       document.querySelectorAll(".gsd-steer-note").forEach((el) => el.remove());
@@ -1251,6 +1393,10 @@ function handleMessage(event: MessageEvent): void {
       const data = msg;
 
       // Clear current state
+      telegramTurn = false;
+      state.pendingPromptDraft = undefined;
+      state.isPending = false;
+      document.getElementById("rejectedDrafts")?.replaceChildren();
       state.entries = [];
       state.currentTurn = null;
       renderer.resetStreamingState();
@@ -1265,6 +1411,8 @@ function handleMessage(event: MessageEvent): void {
 
       // Apply the new state
       if (data.state) {
+        if (data.state.restoreActive !== undefined) state.restoreActive = data.state.restoreActive;
+        if (data.state.promptBlock !== undefined) setPromptBlock(data.state.promptBlock);
         state.model = data.state.model || null;
         if ("thinkingLevel" in data.state) {
           state.thinkingLevel = data.state.thinkingLevel ?? null;
@@ -1298,6 +1446,7 @@ function handleMessage(event: MessageEvent): void {
       break;
 
     case "telegram_user_message": {
+      telegramTurn = true;
       const tmMsg = msg as any;
       const entry: ChatEntry = {
         id: nextId(),
@@ -1469,7 +1618,7 @@ function handleMessage(event: MessageEvent): void {
       };
 
       // Per-turn usage snapshot
-      _lastMessageUsage = {
+      lastMessageUsage = {
         input: turnInput,
         output: turnOutput,
         cacheRead: turnCacheRead,

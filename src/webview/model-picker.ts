@@ -56,6 +56,7 @@ export function hide(): void {
     focusTrapHandler = null;
   }
   pickerEl.classList.add("gsd-hidden");
+  pickerEl.onkeydown = null;
   pickerEl.innerHTML = "";
   restoreFocus(triggerEl);
   triggerEl = null;
@@ -95,7 +96,7 @@ export function render(): void {
     allModels.push(...providerModels);
   }
   // Set initial activeIndex to current model if not yet set
-  if (activeIndex < 0) {
+  if (activeIndex < 0 || activeIndex >= allModels.length) {
     activeIndex = allModels.findIndex(m => m.id === currentId && m.provider === currentProvider);
     if (activeIndex < 0) activeIndex = 0;
   }
@@ -154,15 +155,7 @@ export function render(): void {
     const modelId = el.dataset.modelId!;
     vscode.postMessage({ type: "set_model", provider, modelId });
     hide();
-    if (state.model) {
-      state.model.id = modelId;
-      state.model.provider = provider;
-      const m = state.availableModels.find((m) => m.id === modelId && m.provider === provider);
-      if (m) {
-        state.model.name = m.name || m.id;
-        state.model.contextWindow = m.contextWindow;
-      }
-    }
+    // The extension confirms the change after checking the active turn.
     onUpdateHeaderUI();
     onUpdateFooterUI();
     setTimeout(() => vscode.postMessage({ type: "get_state" }), DELAYED_STATE_REFRESH_MS);
@@ -173,7 +166,7 @@ export function render(): void {
   });
 
   // Arrow key navigation
-  pickerEl.addEventListener("keydown", (e: KeyboardEvent) => {
+  pickerEl.onkeydown = (e: KeyboardEvent) => {
     if (e.key === "ArrowDown") {
       e.preventDefault();
       activeIndex = Math.min(activeIndex + 1, totalItems - 1);
@@ -190,7 +183,7 @@ export function render(): void {
       e.preventDefault();
       hide();
     }
-  });
+  };
 
   function focusActiveItem(): void {
     items.forEach((el, i) => {

@@ -14,6 +14,10 @@ export interface SessionResolver {
 export interface BridgeSessionState {
   client: BridgeClient | null;
   isStreaming: boolean;
+  /** Identifies the conversation a queued message may reach, not just the panel. */
+  conversation?: symbol;
+  /** Resolves only after summary preparation and the summary reply both finish. */
+  restoreReady?: Promise<boolean>;
 }
 
 export interface BridgeImage {
@@ -34,6 +38,7 @@ interface StreamingState {
   sendingPlaceholder: boolean;
   placeholderPromise: Promise<number | null> | null;
   queuedDeltas: string[];
+  finishing: boolean;
 }
 
 interface QueuedMessage {
@@ -43,6 +48,11 @@ interface QueuedMessage {
   /** Thread the message arrived on. number = topic thread, null = General topic. */
   originThreadId?: number | null;
   isGeneralTopic?: boolean;
+}
+
+interface QueuedDelivery extends QueuedMessage {
+  conversation?: symbol;
+  restore?: { ready: Promise<boolean>; deadline: number };
 }
 
 export type InboundMessageCallback = (sessionId: string, text: string, images?: BridgeImage[], opts?: { isGeneralTopic?: boolean }) => void;
@@ -73,7 +83,7 @@ export class TelegramBridge {
   private streamingGranularity: "off" | "throttled" | "final-only" = "throttled";
   private onInboundMessage: InboundMessageCallback | undefined;
   private onRestartRequest: RestartRequestCallback | undefined;
-  private readonly messageQueue = new Map<string, QueuedMessage[]>();
+  private readonly messageQueue = new Map<string, QueuedDelivery[]>();
   private readonly processingSession = new Set<string>();
   /** The session that owns the General topic (no thread id). null = none. */
   private generalSessionId: string | null = null;
@@ -577,7 +587,10 @@ export class TelegramBridge {
       queue = [];
       this.messageQueue.set(sessionId, queue);
     }
-    queue.push(msg);
+    const session = this.resolveSession(sessionId);
+    queue.push({ ...msg, conversation: session?.conversation, restore: session?.restoreReady && {
+      ready: session.restoreReady, deadline: Date.now() + this.RESTORE_TIMEOUT_MS,
+    } });
 
     const isProcessing = this.processingSession.has(sessionId);
     this.logger.info(`[telegram-bridge] Enqueued ${msg.routeLabel} for ${sessionId} (queueLen=${queue.length}, processing=${isProcessing})`);
@@ -589,6 +602,17 @@ export class TelegramBridge {
   private readonly CLIENT_RETRY_MS = 2000;
   private readonly CLIENT_MAX_RETRIES = 5;
   private readonly PROMPT_TIMEOUT_MS = 120_000;
+  private readonly RESTORE_TIMEOUT_MS = 120_000;
+
+  private async withTimeout<T>(operation: Promise<T>, delay: number): Promise<T | "timeout"> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<"timeout">(resolve => { timer = setTimeout(() => resolve("timeout"), delay); });
+    try {
+      return await Promise.race([operation, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   private drainQueue(sessionId: string): void {
     const queue = this.messageQueue.get(sessionId);
@@ -603,25 +627,26 @@ export class TelegramBridge {
     const msg = queue.shift()!;
     this.logger.info(`[telegram-bridge] Draining ${msg.routeLabel} for ${sessionId} (remaining=${queue.length})`);
 
-    const waitForClient = async (): Promise<BridgeSessionState | undefined> => {
+    const waitForClient = async (): Promise<void> => {
       for (let attempt = 0; attempt < this.CLIENT_MAX_RETRIES; attempt++) {
         const s = this.resolveSession(sessionId);
-        if (s?.client) return s;
+        if (s?.conversation !== msg.conversation || s?.client) return;
         this.logger.info(`[telegram-bridge] Waiting for client ${sessionId} (attempt ${attempt + 1}/${this.CLIENT_MAX_RETRIES})`);
         const delay = Math.min(2000 * Math.pow(2, attempt), 16000) + Math.floor(Math.random() * 500);
         await new Promise((r) => setTimeout(r, delay));
       }
-      return undefined;
     };
 
-    const notifyUnavailable = (reason: string, responseThread: number | null | undefined) => {
+    const responseThread = msg.originThreadId !== undefined
+      ? msg.originThreadId : this.topicManager.getTopicForSession(sessionId);
+    const notifyUnavailable = (reason: string, canRestart = true) => {
       this.logger.info(`[telegram-bridge] unavailable for ${sessionId}: ${reason}`);
       if (responseThread === undefined) return;
-      const sendOpts: Record<string, unknown> = {
+      const sendOpts: Record<string, unknown> = canRestart ? {
         reply_markup: {
           inline_keyboard: [[{ text: "🔄 Restart GSD", callback_data: `restart:${sessionId}` }]],
         },
-      };
+      } : {};
       if (responseThread != null) sendOpts.message_thread_id = responseThread;
       this.api.sendMessage(
         this.chatId,
@@ -631,18 +656,25 @@ export class TelegramBridge {
     };
 
     const deliver = async () => {
-      // Response thread: prefer the thread the message arrived on (null = General),
-      // else fall back to the session's registered topic. undefined = unknown.
-      const responseThread: number | null | undefined = msg.originThreadId !== undefined
-        ? msg.originThreadId
-        : (this.topicManager.getTopicForSession(sessionId) ?? undefined);
-      if (responseThread !== undefined) {
-        this.activeResponseThread.set(sessionId, responseThread);
+      if (msg.restore) {
+        const remaining = msg.restore.deadline - Date.now();
+        const restored = remaining > 0 ? await this.withTimeout(msg.restore.ready, remaining) : "timeout";
+        if (restored !== true) {
+          const reason = restored === "timeout" ? "the conversation is still being restored; retry when it finishes"
+            : "the conversation restore did not finish; reopen it or start a new conversation in VS Code";
+          notifyUnavailable(reason, false);
+          return;
+        }
       }
 
-      let current = await waitForClient();
+      await waitForClient();
+      let current = this.resolveSession(sessionId);
+      if (current?.conversation !== msg.conversation) {
+        notifyUnavailable("the conversation changed", false);
+        return;
+      }
       if (!current?.client) {
-        notifyUnavailable("the session is not running", responseThread);
+        notifyUnavailable("the session is not running");
         return;
       }
 
@@ -657,25 +689,29 @@ export class TelegramBridge {
           }
         }
         await new Promise((r) => setTimeout(r, 800));
-        current = await waitForClient();
+        await waitForClient();
+        current = this.resolveSession(sessionId);
+        if (current?.conversation !== msg.conversation) {
+          notifyUnavailable("the conversation changed", false);
+          return;
+        }
         if (!current?.client) {
-          notifyUnavailable("the session stopped while handling a previous message", responseThread);
+          notifyUnavailable("the session stopped while handling a previous message");
           return;
         }
       }
 
       this.onInboundMessage?.(sessionId, msg.text, msg.images, { isGeneralTopic: msg.isGeneralTopic });
       if (responseThread !== undefined) {
+        this.activeResponseThread.set(sessionId, responseThread);
         this.startTypingLoop(sessionId, responseThread);
       }
       this.logger.info(`[telegram-bridge] Calling prompt for ${sessionId}`);
-      const promptPromise = current.client.prompt(msg.text, msg.images);
-      const timeoutPromise = new Promise<"timeout">((r) => setTimeout(() => r("timeout"), this.PROMPT_TIMEOUT_MS));
-      const result = await Promise.race([promptPromise, timeoutPromise]);
+      const result = await this.withTimeout(current.client.prompt(msg.text, msg.images), this.PROMPT_TIMEOUT_MS);
       if (result === "timeout") {
         this.stopTypingLoop(sessionId);
         this.logger.info(`[telegram-bridge] prompt timed out for ${sessionId} — continuing drain`);
-        notifyUnavailable("the process stopped responding", responseThread);
+        notifyUnavailable("the process stopped responding");
       } else {
         this.logger.info(`[telegram-bridge] Routed ${msg.routeLabel} to ${sessionId}`);
       }
@@ -686,7 +722,7 @@ export class TelegramBridge {
         this.stopTypingLoop(sessionId);
         const errMsg = err instanceof Error ? err.message : String(err);
         this.logger.info(`[telegram-bridge] prompt error for ${sessionId}: ${redactToken(errMsg, this.botToken)}`);
-        notifyUnavailable("an unexpected error occurred", this.getResponseThread(sessionId));
+        notifyUnavailable("an unexpected error occurred");
       })
       .finally(() => {
         this.activeResponseThread.delete(sessionId);
@@ -858,11 +894,10 @@ export class TelegramBridge {
       return;
     }
 
-    let state = this.streamingState.get(sessionId);
-    if (!state) {
-      state = { messageId: null, accumulatedText: "", pendingEdit: null, sendingPlaceholder: false, placeholderPromise: null, queuedDeltas: [] };
-      this.streamingState.set(sessionId, state);
-    }
+    const state: StreamingState = this.streamingState.get(sessionId) ?? {
+      messageId: null, accumulatedText: "", pendingEdit: null, sendingPlaceholder: false, placeholderPromise: null, queuedDeltas: [], finishing: false,
+    };
+    this.streamingState.set(sessionId, state);
 
     state.accumulatedText += delta;
 
@@ -872,23 +907,25 @@ export class TelegramBridge {
       if (threadId != null) sendOpts.message_thread_id = threadId;
       state.placeholderPromise = this.api.sendMessage(this.chatId, "…", sendOpts)
         .then((msg) => {
-          state!.messageId = msg.message_id;
-          state!.sendingPlaceholder = false;
-          state!.placeholderPromise = null;
-          if (state!.queuedDeltas.length > 0) {
-            state!.accumulatedText += state!.queuedDeltas.join("");
-            state!.queuedDeltas = [];
+          if (this.streamingState.get(sessionId) !== state) return null;
+          state.messageId = msg.message_id;
+          state.sendingPlaceholder = false;
+          state.placeholderPromise = null;
+          if (state.queuedDeltas.length > 0) {
+            state.accumulatedText += state.queuedDeltas.join("");
+            state.queuedDeltas = [];
           }
           this.scheduleEdit(sessionId);
           this.logger.info(`[telegram-bridge] Streaming started for ${sessionId}, placeholder msg=${msg.message_id}`);
           return msg.message_id;
         })
         .catch((err: unknown) => {
+          if (this.streamingState.get(sessionId) !== state) return null;
           const msg = err instanceof Error ? err.message : String(err);
           this.logger.info(`[telegram-bridge] Placeholder send error: ${redactToken(msg, this.botToken)}`);
-          state!.sendingPlaceholder = false;
-          state!.placeholderPromise = null;
-          this.streamingState.delete(sessionId);
+          state.sendingPlaceholder = false;
+          state.placeholderPromise = null;
+          if (!state.finishing) this.streamingState.delete(sessionId);
           return null;
         });
       return;
@@ -915,17 +952,24 @@ export class TelegramBridge {
       return;
     }
     this.logger.info(`[telegram-bridge] handleStreamEnd: session=${sessionId}, hasState=${!!state}, messageId=${state?.messageId}, textLen=${finalText.length}`);
+    if (state) {
+      if (state.finishing) return;
+      state.finishing = true;
+    }
 
     const doFlush = async (resolvedMessageId: number | null) => {
+      // Stop may have cleared this stream while its placeholder was in flight.
+      if (this.streamingState.get(sessionId) !== state) return;
       if (state?.pendingEdit) {
         clearTimeout(state.pendingEdit);
         state.pendingEdit = null;
       }
+      // Release this stream before dispatch; a later reply owns its own state.
+      this.streamingState.delete(sessionId);
 
       const text = markdownToTelegramHtml(truncateMessage(finalText));
 
       if (!resolvedMessageId) {
-        this.streamingState.delete(sessionId);
         if (finalText) {
           const sendOpts: Record<string, unknown> = { parse_mode: "HTML" };
           if (threadId != null) sendOpts.message_thread_id = threadId;
@@ -942,8 +986,7 @@ export class TelegramBridge {
           .catch((err: unknown) => {
             const msg = err instanceof Error ? err.message : String(err);
             this.logger.info(`[telegram-bridge] Final edit error: ${redactToken(msg, this.botToken)}`);
-          })
-          .finally(() => this.streamingState.delete(sessionId));
+          });
       }
     };
 
@@ -970,12 +1013,14 @@ export class TelegramBridge {
   }
 
   clearStreamingState(sessionId?: string): void {
-    if (sessionId) {
+    if (sessionId !== undefined) {
+      this.stopTypingLoop(sessionId);
       const state = this.streamingState.get(sessionId);
       if (state?.pendingEdit) clearTimeout(state.pendingEdit);
       this.streamingState.delete(sessionId);
       this.logger.info(`[telegram-bridge] Cleared streaming state for ${sessionId}`);
     } else {
+      for (const id of this.typingLoops.keys()) this.stopTypingLoop(id);
       for (const [id, state] of this.streamingState) {
         if (state.pendingEdit) clearTimeout(state.pendingEdit);
         this.logger.info(`[telegram-bridge] Cleared streaming state for ${id}`);
@@ -986,10 +1031,10 @@ export class TelegramBridge {
 
   private scheduleEdit(sessionId: string): void {
     const state = this.streamingState.get(sessionId);
-    if (!state || state.messageId === null) return;
+    if (!state || state.messageId === null || state.finishing) return;
 
     state.pendingEdit = setTimeout(() => {
-      this.flushEdit(sessionId);
+      if (this.streamingState.get(sessionId) === state) this.flushEdit(sessionId);
     }, this.EDIT_THROTTLE_MS);
   }
 

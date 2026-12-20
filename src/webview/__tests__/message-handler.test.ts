@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi, type Mock } from "vitest";
+import type { HandlerDeps } from "../handlers/handler-state";
 
 import { state } from "../state";
 
@@ -25,6 +26,7 @@ vi.mock("../renderer", () => ({
 
 vi.mock("../session-history", () => ({
   setCurrentSessionId: vi.fn(),
+  clearSwitching: vi.fn(),
   updateSessions: vi.fn(),
   showError: vi.fn(),
   hide: vi.fn(),
@@ -72,7 +74,8 @@ vi.mock("../file-handling", () => ({
   addFileAttachments: vi.fn(),
 }));
 
-vi.mock("../helpers", () => ({
+vi.mock(import("../helpers"), async (importOriginal) => ({
+  ...await importOriginal(),
   escapeHtml: (s: string) => s,
   formatMarkdownNotes: (s: string) => s,
   formatShortDate: (s: string) => s,
@@ -110,15 +113,15 @@ import * as keyboard from "../keyboard";
 let messagesContainer: HTMLElement;
 let welcomeScreen: HTMLElement;
 let promptInput: HTMLTextAreaElement;
-let mockVscode: { postMessage: ReturnType<typeof vi.fn> };
-let mockUpdateAllUI: ReturnType<typeof vi.fn>;
-let mockUpdateHeaderUI: ReturnType<typeof vi.fn>;
-let mockUpdateFooterUI: ReturnType<typeof vi.fn>;
-let mockUpdateInputUI: ReturnType<typeof vi.fn>;
-let mockUpdateOverlayIndicators: ReturnType<typeof vi.fn>;
-let mockUpdateWorkflowBadge: ReturnType<typeof vi.fn>;
-let mockHandleModelRouted: ReturnType<typeof vi.fn>;
-let mockAutoResize: ReturnType<typeof vi.fn>;
+let mockVscode: { postMessage: Mock<(msg: unknown) => void> };
+let mockUpdateAllUI: Mock<() => void>;
+let mockUpdateHeaderUI: Mock<() => void>;
+let mockUpdateFooterUI: Mock<() => void>;
+let mockUpdateInputUI: Mock<() => void>;
+let mockUpdateOverlayIndicators: Mock<() => void>;
+let mockUpdateWorkflowBadge: Mock<HandlerDeps["updateWorkflowBadge"]>;
+let mockHandleModelRouted: Mock<HandlerDeps["handleModelRouted"]>;
+let mockAutoResize: Mock<() => void>;
 let mockAnnounce: ReturnType<typeof vi.fn>;
 
 function resetState(): void {
@@ -220,6 +223,27 @@ describe("message-handler", () => {
   // ============================================================
 
   describe("state message", () => {
+    it("refreshes open effort choices when the catalog or selected model changes", () => {
+      const model = { id: "gpt-example", name: "Example", provider: "OpenAI", effortLevels: ["low"] };
+      vi.mocked(thinkingPicker.refresh).mockClear();
+      sendMessage({ type: "available_models", models: [model] });
+      expect(thinkingPicker.refresh).toHaveBeenCalledTimes(1);
+      sendMessage({ type: "state", data: { model, thinkingLevel: "off" } });
+      expect(thinkingPicker.refresh).toHaveBeenCalledTimes(2);
+    });
+
+    it("preserves partial state and drops the old context window on a switch", () => {
+      sendMessage({type: "state", data: {model: {id: "gpt-example", name: "Example", provider: "OpenAI", contextWindow: 272000}, isStreaming: true}});
+      sendMessage({type: "state", data: {telegramSyncActive: true}});
+      expect(state.model?.id).toBe("gpt-example");
+      expect(state.isStreaming).toBe(true);
+      expect(state.sessionStats.contextWindow).toBe(272000);
+      sendMessage({type: "state", data: {model: {id: "claude-example", name: "Example", provider: "Claude Code CLI"}}});
+      expect(state.sessionStats.contextWindow).toBeFalsy();
+      sendMessage({type: "state", data: {model: null}});
+      expect(state.model).toBeNull();
+    });
+
     it("updates model and streaming state", () => {
       sendMessage({
         type: "state",
@@ -318,6 +342,22 @@ describe("message-handler", () => {
       expect(state.sessionStats.cost).toBe(0.12);
     });
 
+    it("starts usage tracking from zero when a new conversation replaces session stats", () => {
+      state.model = { id: "test", name: "Test", provider: "test", contextWindow: 100_000 };
+      sendMessage({ type: "message_end", message: { role: "assistant", usage: { input: 10_000, output: 500 } } });
+      sendMessage({ type: "cost_update", cumulativeCost: 0.10, tokens: { input: 10_000, output: 500 } });
+      expect(state.sessionStats.contextTokens).toBe(10_500);
+
+      // The New Conversation action replaces the stats object without a host acknowledgement.
+      state.sessionStats = {};
+      sendMessage({ type: "cost_update", cumulativeCost: 0.02, tokens: { input: 1_000, output: 100 } });
+      sendMessage({ type: "message_end", message: { role: "assistant", usage: { input: 1_000, output: 100 } } });
+
+      expect(state.sessionStats.cost).toBe(0.02);
+      expect(state.sessionStats.tokens?.total).toBe(1_100);
+      expect(state.sessionStats.contextTokens).toBe(1_100);
+    });
+
     it("does NOT compute contextPercent from cost_update (deferred to message_end)", () => {
       state.sessionStats.contextWindow = 200_000;
       sendMessage({
@@ -408,6 +448,97 @@ describe("message-handler", () => {
   // ============================================================
 
   describe("message_update message", () => {
+    it.each([
+      ["server tool with missing id", "server_tool_use", { type: "serverToolUse", name: "web_search" }],
+      ["server tool with non-string name", "server_tool_use", { type: "serverToolUse", id: "search-1", name: 42 }],
+      ["search result with non-string toolUseId", "web_search_result", { type: "webSearchResult", toolUseId: 42, content: [] }],
+      ["search result with a null block", "web_search_result", null],
+      ["client tool with a non-string id", "toolcall_start", { type: "toolCall", id: 42, name: "Read" }],
+      ["client tool with an empty name", "toolcall_start", { type: "tool_use", id: "read-1", name: "" }],
+    ] as const)("ignores a malformed %s", (_label, type, block) => {
+      sendMessage({ type: "agent_start" });
+      sendMessage({
+        type: "message_update",
+        assistantMessageEvent: { type, partial: { content: [block] }, contentIndex: 0 },
+      });
+      expect(renderer.appendServerToolSegment).not.toHaveBeenCalled();
+      expect(renderer.completeServerToolSegment).not.toHaveBeenCalled();
+      expect(renderer.appendToolSegmentElement).not.toHaveBeenCalled();
+      expect(state.currentTurn?.segments).toEqual([]);
+      expect(state.currentTurn?.toolCalls.size).toBe(0);
+      expect(state.entries).toEqual([]);
+    });
+
+    it("rejects a malformed direct client tool block", () => {
+      sendMessage({ type: "agent_start" });
+      sendMessage({
+        type: "message_update",
+        assistantMessageEvent: {
+          type: "toolcall_start",
+          toolCall: { type: "tool-use", id: "read-1", name: { label: "Read" } },
+        },
+      });
+      expect(renderer.appendToolSegmentElement).not.toHaveBeenCalled();
+      expect(state.currentTurn?.segments).toEqual([]);
+      expect(state.currentTurn?.toolCalls.size).toBe(0);
+      expect(state.entries).toEqual([]);
+    });
+
+    it("renders valid tool starts and search results without duplicate segments", async () => {
+      const actual = await vi.importActual<typeof renderer>("../renderer");
+      const appendServerTool = vi.mocked(renderer.appendServerToolSegment);
+      const completeServerTool = vi.mocked(renderer.completeServerToolSegment);
+      const appendClientTool = vi.mocked(renderer.appendToolSegmentElement);
+      actual.init({ messagesContainer, welcomeScreen });
+      appendServerTool.mockImplementation(actual.appendServerToolSegment);
+      completeServerTool.mockImplementation(actual.completeServerToolSegment);
+      appendClientTool.mockImplementation(actual.appendToolSegmentElement);
+
+      try {
+        sendMessage({ type: "agent_start" });
+        sendMessage({
+          type: "message_update",
+          assistantMessageEvent: {
+            type: "server_tool_use",
+            partial: { content: [null, { type: "serverToolUse", id: "search-1", name: "web_search", input: { query: "vitest" } }] },
+            contentIndex: 1,
+          },
+        });
+        expect(messagesContainer.querySelector(".gsd-server-tool-card.running")?.textContent).toContain("vitest");
+        sendMessage({
+          type: "message_update",
+          assistantMessageEvent: {
+            type: "web_search_result",
+            partial: { content: [{ type: "webSearchResult", toolUseId: "search-1", content: [{ type: "web_search_result" }] }] },
+            contentIndex: 0,
+          },
+        });
+        expect(messagesContainer.querySelector(".gsd-server-tool-card.done .gsd-server-tool-count")?.textContent).toBe("1 result");
+
+        const directToolStart = {
+          type: "message_update",
+          assistantMessageEvent: {
+            type: "toolcall_start",
+            toolCall: { type: "tool-use", id: "read-1", name: "Read" },
+          },
+        };
+        sendMessage(directToolStart);
+        sendMessage(directToolStart);
+        expect(messagesContainer.querySelector('[data-tool-id="read-1"].running')?.textContent).toContain("Read");
+        expect(state.currentTurn?.segments).toHaveLength(2);
+        expect(state.currentTurn?.toolCalls.size).toBe(1);
+        expect(state.entries).toEqual([]);
+        expect(appendServerTool).toHaveBeenCalledTimes(1);
+        expect(completeServerTool).toHaveBeenCalledTimes(1);
+        expect(appendClientTool).toHaveBeenCalledTimes(1);
+      } finally {
+        actual.resetStreamingState();
+        appendServerTool.mockReset();
+        completeServerTool.mockReset();
+        appendClientTool.mockReset();
+      }
+    });
+
     it("appends text delta to renderer", () => {
       sendMessage({ type: "agent_start" });
       vi.clearAllMocks();

@@ -9,7 +9,13 @@ permissions:
   contents: write
 
 jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   build-and-release:
+    needs: verify
     runs-on: ubuntu-latest
     if: >-
       !startsWith(github.event.head_commit.message, 'chore: bump version')
@@ -45,11 +51,7 @@ jobs:
             PATCH=$((PATCH + 1))
             NEW_VERSION="${MAJOR}.${MINOR}.${PATCH}"
 
-            node -e "
-              const pkg = require('./package.json');
-              pkg.version = '${NEW_VERSION}';
-              require('fs').writeFileSync('package.json', JSON.stringify(pkg, null, '\t') + '\n');
-            "
+            npm version "$NEW_VERSION" --no-git-tag-version --ignore-scripts
 
             echo "version=${NEW_VERSION}" >> "$GITHUB_OUTPUT"
             echo "bumped=true" >> "$GITHUB_OUTPUT"
@@ -62,16 +64,13 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build
-        run: npm run build
-
       - name: Package VSIX
-        run: npx @vscode/vsce package --no-dependencies
+        run: npm run package
 
       - name: Commit version bump
         if: steps.version.outputs.bumped == 'true'
         run: |
-          git add package.json
+          git add package.json package-lock.json
           git commit -m "chore: bump version to ${{ steps.version.outputs.version }}"
           git push https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git HEAD:master
 
@@ -147,4 +146,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish to VS Code Marketplace
-        run: npx @vscode/vsce publish --no-dependencies --pat "${{ secrets.VSCE_PAT }}"
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: npx --no-install vsce publish --packagePath "rokketek-wrapper-${{ steps.version.outputs.version }}.vsix"

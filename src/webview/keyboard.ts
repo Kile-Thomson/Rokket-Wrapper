@@ -5,8 +5,9 @@
 import type { WebviewToExtensionMessage } from "../shared/types";
 import { CSS_ANIMATION_SETTLE_MS, COPY_BUTTON_RESET_MS } from "../shared/constants";
 import { scrollToBottom, sanitizeUrl } from "./helpers";
-import { state } from "./state";
+import { canStopTurn, state } from "./state";
 import { createFocusTrap, saveFocus, restoreFocus } from "./a11y";
+import { registerCleanup } from "./dispose";
 import * as slashMenu from "./slash-menu";
 import * as modelPicker from "./model-picker";
 import * as thinkingPicker from "./thinking-picker";
@@ -139,7 +140,11 @@ function setupKeyboardHandlers(): void {
     }
 
     if (sessionHistory.isVisible()) {
-      if (sessionHistory.handleKeyDown(e)) return;
+      if (e.key === "Escape" && state.restoreActive) return;
+      if (sessionHistory.handleKeyDown(e)) {
+        e.stopPropagation();
+        return;
+      }
     }
     if (slashMenu.isVisible()) {
       if (e.key === "ArrowDown") {
@@ -175,30 +180,13 @@ function setupKeyboardHandlers(): void {
         if (!state.isCompacting) sendMessage();
       }
     }
-    if (e.key === "Escape" && (state.isStreaming || state.isPending)) {
+    if (e.key === "Escape" && !state.restoreActive && (canStopTurn() || state.isPending)) {
       vscode.postMessage({ type: "interrupt" });
     }
   });
 
-  // Global keyboard handler for overlay panels
-  document.addEventListener("keydown", (e: KeyboardEvent) => {
-    if (visualizer.isVisible()) {
-      if (visualizer.handleKeyDown(e)) return;
-    }
-    if (sessionHistory.isVisible()) {
-      if (sessionHistory.handleKeyDown(e)) return;
-    }
-    if (e.key === "Escape") {
-      if (thinkingPicker.isVisible()) {
-        thinkingPicker.hide();
-        return;
-      }
-      if (modelPicker.isVisible()) {
-        modelPicker.hide();
-        return;
-      }
-    }
-  });
+  document.addEventListener("keydown", handleDocumentKeyDown);
+  registerCleanup("keyboard:document", () => document.removeEventListener("keydown", handleDocumentKeyDown));
 
   // Keyboard support for version badge (role="button")
   headerVersion.addEventListener("keydown", (e: KeyboardEvent) => {
@@ -232,6 +220,22 @@ function setupKeyboardHandlers(): void {
     const selection = window.getSelection()?.toString();
     if (selection) vscode.postMessage({ type: "copy_text", text: selection });
   });
+}
+
+function handleDocumentKeyDown(e: KeyboardEvent): void {
+  if (visualizer.isVisible() && visualizer.handleKeyDown(e)) return;
+  const stopRestore = e.key === "Escape" && state.restoreActive;
+  if (!stopRestore && sessionHistory.isVisible() && sessionHistory.handleKeyDown(e)) return;
+  if (e.key !== "Escape") return;
+  if (thinkingPicker.isVisible()) {
+    thinkingPicker.hide();
+  } else if (modelPicker.isVisible()) {
+    modelPicker.hide();
+  } else if (stopRestore && !e.defaultPrevented) {
+    // Restore can start with focus in History and continue after History closes.
+    e.preventDefault();
+    vscode.postMessage({ type: "interrupt" });
+  }
 }
 
 // ============================================================
@@ -278,7 +282,7 @@ function setupClickHandlers(): void {
       loader.addEventListener("keydown", changelogNavHandler);
 
       // Close button click
-      loader.querySelector(".gsd-changelog-close")?.addEventListener("click", dismissChangelog);
+      loader.querySelector(".gsd-changelog-close")?.addEventListener("click", () => dismissChangelog());
 
       // Focus the close button (or the container if no close button)
       const closeBtn = loader.querySelector<HTMLElement>(".gsd-changelog-close");
@@ -371,8 +375,8 @@ function setupClickHandlers(): void {
 
 function setupButtonHandlers(): void {
   sendBtn.addEventListener("click", () => {
-    if (state.isCompacting) return;
-    if (state.isStreaming) {
+    if (state.isCompacting && !state.restoreActive) return;
+    if (canStopTurn()) {
       vscode.postMessage({ type: "interrupt" });
     } else {
       sendMessage();
@@ -571,14 +575,24 @@ export function handleNewConversation(): void {
     const confirmed = confirm('You have an unsent draft. Start a new conversation and discard it?');
     if (!confirmed) return;
   }
-  vscode.postMessage({ type: "new_conversation" });
+  const costEpoch = globalThis.crypto.randomUUID();
+  state.costEpoch = costEpoch;
+  state.sessionStats = {};
+  // The old turn's acknowledgement and draft recovery do not survive the reset.
+  const wasPending = state.isPending || !!state.pendingPromptDraft;
+  state.pendingPromptDraft = undefined;
+  document.getElementById("rejectedDrafts")?.replaceChildren();
+  state.isPending = false;
+  state.isStreaming = false;
   state.entries = [];
   state.currentTurn = null;
   renderer.resetStreamingState();
-  state.sessionStats = {};
   renderer.clearMessages();
   welcomeScreen.classList.remove("gsd-hidden");
+  sessionHistory.setCurrentSessionId(null);
   sessionHistory.hide();
   modelPicker.hide();
   updateAllUI();
+  if (wasPending) vscode.postMessage({ type: "interrupt" } satisfies WebviewToExtensionMessage);
+  vscode.postMessage({ type: "new_conversation", costEpoch } satisfies WebviewToExtensionMessage);
 }

@@ -2,7 +2,7 @@
   <img src="resources/rokket-icon.png" alt="Rokketek" width="128" />
 </p>
 
-A VS Code extension that provides a rich GUI for Claude Code CLI and Codex CLI — with Telegram remote control, push-to-talk voice input, and a polished webview interface.
+RokketWrapper lets you use Claude Code and OpenAI Codex in VS Code. You can send prompts from Telegram or record them with your microphone.
 
 <img alt="RokketWrapper" src="https://github.com/user-attachments/assets/bb94a03e-3db9-48c7-b2f8-12e3b355c7fc" style="max-width:100%" />
 
@@ -13,7 +13,7 @@ A VS Code extension that provides a rich GUI for Claude Code CLI and Codex CLI �
 - **Push-to-talk voice input** — hold the mic button to record, release to transcribe and send (OpenAI, Azure, or xAI)
 - **Streaming responses** — real-time token streaming with tool call visibility
 - **Tool call tracking** — see each tool call as it runs with inline result summaries
-- **Thinking/effort levels** — set reasoning depth (off / low / medium / high / xhigh) per model
+- Choose a model in the chat header. The effort menu shows the levels that model supports. Default leaves the choice to the CLI.
 - **Session history** — persistent conversation history with rename and delete support
 - **Image input** — attach images directly to prompts
 - **Cost tracking** — live token usage and cost displayed in the status bar
@@ -22,19 +22,24 @@ A VS Code extension that provides a rich GUI for Claude Code CLI and Codex CLI �
 
 ## Requirements
 
-- VS Code 1.80+
-- [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code) installed and authenticated (`claude --version`)
-- [Codex CLI](https://github.com/openai/codex) installed and authenticated on device
-- Node.js 18+
+- VS Code 1.94 or later
+- Install and sign in to [Claude Code](https://code.claude.com/docs/en/overview) or [Codex](https://developers.openai.com/codex/cli/). Install both to switch between them.
+
+RokketWrapper asks each CLI for its models when you open a chat. If discovery fails, it uses a short Claude list and the local Codex catalog. With no Codex catalog, choose Codex default to use your CLI settings.
+
 - Optional: Telegram bot token for remote control
 - Optional: API key for voice transcription (OpenAI, Azure, or xAI)
 
 ## Getting Started
 
+Only open projects you trust. RokketWrapper runs both agents without per-action approval, and Codex runs without its sandbox. Either agent can change files and run commands with your account permissions. See [CLI permissions](https://github.com/Kile-Thomson/Rokket-Wrapper/blob/master/SECURITY.md#cli-permission-model).
+
 1. Install the extension from the VS Code Marketplace
 2. Open the RokketWrapper panel from the Activity Bar (or via `Ctrl+Shift+G`)
-3. Configure your provider in Settings (`Ctrl+,` → search `rokketWrapper`)
-4. Start a conversation
+3. In Settings, search for `rokketWrapper` and choose your provider.
+4. Pick a model in the chat header and send a prompt.
+
+Older versions saved only the model name. If RokketWrapper cannot tell which CLI to use after an upgrade, it asks you to choose a model. It saves the provider with your selection.
 
 ### Telegram Setup
 
@@ -127,6 +132,8 @@ The folder opens in a **new VS Code window**; once its agent boots, Telegram syn
 ```
 
 ## Configuration
+
+Set custom Claude Code and Codex executable paths in VS Code User settings on the machine that runs the extension. Workspace settings cannot change which programs run when you open the chat. If you previously set either path in your project, move it to User settings.
 
 | Setting | Description | Default |
 |---|---|---|

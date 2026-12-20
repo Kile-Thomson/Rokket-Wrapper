@@ -33,9 +33,9 @@ function buildMockFetch(): {
   const handlers: Record<string, (body: Record<string, unknown> | null) => unknown> = {
     getMe: () => ({ id: 111, is_bot: true, first_name: "TestBot", username: "testbot" }),
 
-    createForumTopic: (_b) => ({
+    createForumTopic: (b) => ({
       message_thread_id: THREAD_ID,
-      name: _b?.name ?? "topic",
+      name: typeof b?.name === "string" ? b.name : "topic",
     } satisfies ForumTopic),
 
     getUpdates: () => updateQueue.shift() ?? [],
@@ -43,8 +43,8 @@ function buildMockFetch(): {
     sendMessage: (b) => ({
       message_id: 900 + apiCalls.length,
       chat: { id: CHAT_ID, type: "supergroup" },
-      text: b?.text,
-      message_thread_id: b?.message_thread_id,
+      text: typeof b?.text === "string" ? b.text : undefined,
+      message_thread_id: typeof b?.message_thread_id === "number" ? b.message_thread_id : undefined,
     } satisfies TelegramMessage),
 
     editMessageText: (b) => ({

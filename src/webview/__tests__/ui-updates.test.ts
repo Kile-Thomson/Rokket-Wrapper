@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi, type Mock } from "vitest";
 
 import {
   init,
@@ -36,7 +36,7 @@ vi.mock("../helpers", () => ({
 // ============================================================
 
 let deps: UIUpdatesDeps;
-let mockVscode: { postMessage: ReturnType<typeof vi.fn> };
+let mockVscode: { postMessage: Mock<(msg: unknown) => void> };
 
 function createDeps(): UIUpdatesDeps {
   mockVscode = { postMessage: vi.fn() };
@@ -95,17 +95,29 @@ describe("ui-updates", () => {
   // ----------------------------------------------------------
 
   describe("updateHeaderUI", () => {
-    it("shows model badge when model is set", () => {
+    it("shows the selected model name and provider", () => {
+      state.processStatus = "running";
       state.model = { id: "claude-3", name: "Claude 3", provider: "anthropic" };
+      deps.modelBadge.classList.add("gsd-hidden");
       updateHeaderUI();
       expect(deps.modelBadge.textContent).toBe("Claude 3");
-      expect(deps.modelBadge.classList.contains('gsd-hidden')).toBe(false);
+      expect(deps.modelBadge.title).toBe("anthropic / claude-3");
+      expect(deps.modelBadge.classList.contains("gsd-hidden")).toBe(false);
     });
 
-    it("hides model badge when model is null", () => {
-      state.model = null;
+    it("hides the model badge when the chat is stopped without a model", () => {
+      state.processStatus = "stopped";
       updateHeaderUI();
-      expect(deps.modelBadge.classList.contains('gsd-hidden')).toBe(true);
+      expect(deps.modelBadge.classList.contains("gsd-hidden")).toBe(true);
+    });
+
+    it("prompts model selection when the chat is running without a model", () => {
+      state.processStatus = "running";
+      deps.modelBadge.classList.add("gsd-hidden");
+      updateHeaderUI();
+      expect(deps.modelBadge.textContent).toBe("Select model");
+      expect(deps.modelBadge.title).toBe("Select model");
+      expect(deps.modelBadge.classList.contains("gsd-hidden")).toBe(false);
     });
 
     it("uses model id as fallback when name is empty", () => {

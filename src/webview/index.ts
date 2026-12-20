@@ -273,7 +273,8 @@ root.innerHTML = `
           <span id="sendIcon">↑</span>
         </button>
       </div>
-      <div class="gsd-input-hint" id="inputHint"></div>
+      <div class="gsd-input-hint" id="inputHint" role="status"></div>
+      <div id="rejectedDrafts"></div>
     </div>
 
     <footer class="gsd-footer" id="footer">
@@ -695,9 +696,6 @@ function sendMessage(): void {
   slashMenu.hide();
   modelPicker.hide();
 
-  // Debounce rapid double-clicks (skip guard during streaming — steer path must stay responsive)
-  if (!state.isStreaming && shouldDebounce()) return;
-
   // Block sending during compaction
   if (state.isCompacting) return;
 
@@ -762,6 +760,13 @@ function sendMessage(): void {
     return;
   }
 
+  if (!state.hasPromptState) {
+    toasts.show("Still connecting. Your draft is still in the editor.");
+    return;
+  }
+  if (state.promptBlock || state.restoreActive || state.isPending || state.pendingPromptDraft) return;
+  if (!state.isStreaming && shouldDebounce()) return;
+
   // If streaming — steer (but slash commands always go as prompt so
   // the extension host can abort-and-resend reliably)
   const isSlashCommand = text.startsWith("/");
@@ -804,39 +809,34 @@ function sendMessage(): void {
     return;
   }
 
-  // Normal send
-  if (text || state.images.length > 0 || state.files.length > 0) {
-    state.entries.push({
-      id: nextId(),
-      type: "user",
-      text: text || undefined,
-      images: state.images.length > 0 ? [...state.images] : undefined,
-      files: state.files.length > 0 ? [...state.files] : undefined,
-      timestamp: Date.now(),
-    });
-    pruneOldEntries(messagesContainer);
-    welcomeScreen.classList.add('gsd-hidden');
-    renderer.renderNewEntry(state.entries[state.entries.length - 1]);
-    scrollToBottom(messagesContainer, true);
-    // Show thinking dots immediately so the user sees feedback on send.
-    // isPending shows dots + logo glow but keeps the send button as-is.
-    // The button only flips to stop when the backend confirms activity
-    // (agent_start, streaming content, auto_progress, etc.), preserving
-    // the button as a canary for broken connections.
-    renderer.showPendingDots();
-    state.isPending = true;
-    updateInputUI();
-  }
+  // Keep one optimistic prompt until the host admits or rejects this ID.
+  const promptId = globalThis.crypto.randomUUID();
+  const entry = {
+    id: nextId(),
+    type: "user" as const,
+    text: text || undefined,
+    images: state.images.length > 0 ? [...state.images] : undefined,
+    files: state.files.length > 0 ? [...state.files] : undefined,
+    timestamp: Date.now(),
+  };
+  state.pendingPromptDraft = { promptId, entry, text: promptInput.value };
+  state.entries.push(entry);
+  pruneOldEntries(messagesContainer);
+  welcomeScreen.classList.add("gsd-hidden");
+  renderer.renderNewEntry(entry);
+  scrollToBottom(messagesContainer, true);
+  renderer.showPendingDots();
+  state.isPending = true;
+  updateInputUI();
 
   const fullMessage = filePrefix + text;
   const msg: WebviewToExtensionMessage = {
     type: "prompt",
+    promptId,
     message: fullMessage,
-    images: state.images.length > 0 ? [...state.images] : undefined,
+    images: entry.images,
   };
   console.debug(`[gsd:send] Sending prompt, images: ${msg.images?.length ?? 0}${msg.images ? `, total base64 chars: ${msg.images.reduce((s, i) => s + i.data.length, 0)}` : ""}`);
-  vscode.postMessage(msg);
-
   promptInput.value = "";
   state.images = [];
   state.files = [];
@@ -844,6 +844,7 @@ function sendMessage(): void {
   fileHandling.renderImagePreviews();
   fileHandling.renderFileChips();
   autoResize();
+  vscode.postMessage(msg);
 }
 
 (globalThis as any).__gsdSendMessage = sendMessage;

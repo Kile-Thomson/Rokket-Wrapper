@@ -10,6 +10,6 @@ export function shouldDebounce(): boolean {
   return false;
 }
 
-export function _testResetDebounce(): void {
+export function resetSendDebounce(): void {
   lastSendTime = 0;
 }

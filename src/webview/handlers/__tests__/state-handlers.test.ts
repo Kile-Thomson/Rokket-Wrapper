@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi, type Mock } from "vitest";
+import type { HandlerDeps } from "../handler-state";
 
 import { state } from "../../state";
 
@@ -98,15 +99,15 @@ import * as thinkingPicker from "../../thinking-picker";
 let messagesContainer: HTMLElement;
 let welcomeScreen: HTMLElement;
 let promptInput: HTMLTextAreaElement;
-let mockVscode: { postMessage: ReturnType<typeof vi.fn> };
-let mockUpdateAllUI: ReturnType<typeof vi.fn>;
-let mockUpdateHeaderUI: ReturnType<typeof vi.fn>;
-let mockUpdateFooterUI: ReturnType<typeof vi.fn>;
-let mockUpdateInputUI: ReturnType<typeof vi.fn>;
-let mockUpdateOverlayIndicators: ReturnType<typeof vi.fn>;
-let mockUpdateWorkflowBadge: ReturnType<typeof vi.fn>;
-let mockHandleModelRouted: ReturnType<typeof vi.fn>;
-let mockAutoResize: ReturnType<typeof vi.fn>;
+let mockVscode: { postMessage: Mock<(msg: unknown) => void> };
+let mockUpdateAllUI: Mock<() => void>;
+let mockUpdateHeaderUI: Mock<() => void>;
+let mockUpdateFooterUI: Mock<() => void>;
+let mockUpdateInputUI: Mock<() => void>;
+let mockUpdateOverlayIndicators: Mock<() => void>;
+let mockUpdateWorkflowBadge: Mock<HandlerDeps["updateWorkflowBadge"]>;
+let mockHandleModelRouted: Mock<HandlerDeps["handleModelRouted"]>;
+let mockAutoResize: Mock<() => void>;
 
 function resetState(): void {
   state.entries = [];
@@ -193,6 +194,18 @@ describe("state-handlers", () => {
   });
 
   describe("state message", () => {
+    it("preserves partial state and drops the old context window on a switch", () => {
+      sendMessage({type: "state", data: {model: {id: "gpt-example", name: "Example", provider: "OpenAI", contextWindow: 272000}, isStreaming: true}});
+      sendMessage({type: "state", data: {telegramSyncActive: true}});
+      expect(state.model?.id).toBe("gpt-example");
+      expect(state.isStreaming).toBe(true);
+      expect(state.sessionStats.contextWindow).toBe(272000);
+      sendMessage({type: "state", data: {model: {id: "claude-example", name: "Example", provider: "Claude Code CLI"}}});
+      expect(state.sessionStats.contextWindow).toBeFalsy();
+      sendMessage({type: "state", data: {model: null}});
+      expect(state.model).toBeNull();
+    });
+
     it("updates model and streaming state", () => {
       sendMessage({
         type: "state",

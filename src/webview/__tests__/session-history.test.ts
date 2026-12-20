@@ -27,6 +27,8 @@ import {
   type SessionHistoryDeps,
 } from "../session-history";
 
+const sessionDates = { created: "2026-01-01T00:00:00.000Z", modified: "2026-01-01T00:00:00.000Z" };
+
 function createDeps(): SessionHistoryDeps {
   return {
     panelEl: document.createElement("div"),
@@ -34,6 +36,7 @@ function createDeps(): SessionHistoryDeps {
     vscode: { postMessage: vi.fn() },
     _onSessionSwitched: vi.fn(),
     onNewConversation: vi.fn(),
+    hasDraft: () => false,
   };
 }
 
@@ -84,8 +87,8 @@ describe("session-history", () => {
   it("updateSessions renders the session list", () => {
     show();
     updateSessions([
-      { id: "s1", path: "/sessions/s1", name: "Session 1", firstMessage: "Hello", startedAt: Date.now(), messageCount: 5, costTotal: 0.05 },
-      { id: "s2", path: "/sessions/s2", name: "Session 2", firstMessage: "World", startedAt: Date.now(), messageCount: 3, costTotal: 0.02 },
+      { id: "s1", path: "/sessions/s1", name: "Session 1", firstMessage: "Hello", ...sessionDates, messageCount: 5 },
+      { id: "s2", path: "/sessions/s2", name: "Session 2", firstMessage: "World", ...sessionDates, messageCount: 3 },
     ]);
 
     expect(deps.panelEl.innerHTML).toContain("Session 1");
@@ -118,8 +121,8 @@ describe("session-history", () => {
     Element.prototype.scrollIntoView = vi.fn();
     show();
     updateSessions([
-      { id: "s1", path: "/p1", name: "S1", firstMessage: "a", startedAt: 0, messageCount: 1, costTotal: 0 },
-      { id: "s2", path: "/p2", name: "S2", firstMessage: "b", startedAt: 0, messageCount: 1, costTotal: 0 },
+      { id: "s1", path: "/p1", name: "S1", firstMessage: "a", ...sessionDates, messageCount: 1 },
+      { id: "s2", path: "/p2", name: "S2", firstMessage: "b", ...sessionDates, messageCount: 1 },
     ]);
     const event = new KeyboardEvent("keydown", { key: "ArrowDown" });
     const handled = handleKeyDown(event);

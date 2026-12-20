@@ -1,10 +1,11 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - master
   pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   lint-and-test:
@@ -25,5 +26,30 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      - name: Type check
+        run: npm run typecheck
+
       - name: Test with coverage
-        run: npx vitest --run --coverage
+        run: npm run test:coverage
+
+      - name: Package extension
+        run: npm run package
+
+  windows-launchers:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: 'npm'
+      - run: npm ci
+      - name: Test Windows CLI discovery and chat sessions
+        run: >-
+          npm test -- src/extension/cli-executable.test.ts
+          src/extension/model-discovery.test.ts
+          src/extension/model-session.test.ts
+          src/extension/provider/ClaudeCodeProvider.test.ts
+          src/extension/provider/CodexProvider.test.ts

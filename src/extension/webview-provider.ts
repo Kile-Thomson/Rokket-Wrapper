@@ -1,4 +1,7 @@
 import * as vscode from "vscode";
+import { discoverModels } from "./model-discovery";
+import { selectModel, validEffort, type Backend, type SelectableModel } from "./model-catalog";
+import type { Effort } from "../shared/types";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
@@ -6,7 +9,7 @@ import { ClaudeCodeProvider } from "./provider/ClaudeCodeProvider";
 import { CodexProvider } from "./provider/CodexProvider";
 import type { IAgentProvider } from "./provider/IAgentProvider";
 
-import type { ExtensionToWebviewMessage } from "../shared/types";
+import type { ExtensionToWebviewMessage, PromptBlockReason } from "../shared/types";
 import { TopicManager, type TopicManagerLogger } from "./telegram/topicManager";
 import { TelegramApi, redactToken, TelegramNotForumError } from "./telegram/api";
 import { loadTelegramConfig } from "./telegram/config";
@@ -30,17 +33,37 @@ export interface StatusBarUpdate {
   cost?: number;
 }
 
+interface RestoreState {
+  finish: (restored: boolean) => void;
+  provider: IAgentProvider | null;
+  completed: boolean;
+}
+
+interface PromptPreparation {
+  unadmittedPromptId?: string;
+}
+
 interface SessionState {
   provider: IAgentProvider | null;
   webview: vscode.Webview | null;
   panel: vscode.WebviewPanel | null;
   isStreaming: boolean;
+  pendingPrompt: PromptPreparation | null;
+  deliveryEpoch: symbol;
+  restore: RestoreState | null;
+  restoreReady?: Promise<boolean>;
+  launchOnTelegram: boolean;
+  workingDir?: string;
+  providerFailed: boolean;
   accumulatedCost: number;
+  costEpoch?: string;
   messageHandlerDisposable: vscode.Disposable | null;
-  launchPromise: Promise<void> | null;
+  launchPromise: Promise<boolean> | null;
   selectedModel: string | null;
   selectedBackend: "claude-code" | "codex";
-  selectedEffort: string | null;
+  selectedEffort: Effort | null;
+  selectionLoaded?: boolean;
+  modelChoiceRequired?: boolean;
   activeModel: string | null;
   conversationId: string | null;
   conversationMessages: HistoryMessage[];
@@ -56,6 +79,11 @@ function createSessionState(): SessionState {
     webview: null,
     panel: null,
     isStreaming: false,
+    pendingPrompt: null,
+    deliveryEpoch: Symbol(),
+    restore: null,
+    launchOnTelegram: false,
+    providerFailed: false,
     accumulatedCost: 0,
     messageHandlerDisposable: null,
     launchPromise: null,
@@ -71,7 +99,19 @@ function createSessionState(): SessionState {
   };
 }
 
+function finishRestore(session: SessionState, restored: boolean): void {
+  const restore = session.restore;
+  if (!restore) return;
+  session.restore = null;
+  // Keep a failed restore unavailable to both callers until New Conversation or a successful restore.
+  if (restored) session.restoreReady = undefined;
+  else session.deliveryEpoch = Symbol();
+  restore.finish(restored);
+}
+
 function cleanupSessionState(session: SessionState): void {
+  session.pendingPrompt = null;
+  finishRestore(session, false);
   session.provider?.stop().catch(() => { /* best effort */ });
   session.provider = null;
   session.messageHandlerDisposable?.dispose();
@@ -80,191 +120,28 @@ function cleanupSessionState(session: SessionState): void {
   session.workflowFsWatcher = null;
 }
 
-interface SelectableModel {
-  id: string;
-  name: string;
-  provider: "Claude Code CLI" | "OpenAI";
-  agentBackend: "claude-code" | "codex";
-  reasoning: boolean;
-  contextWindow: number;
+function cliModel(id: string | null): string | null {
+  return id === "codex" ? null : id;
 }
 
-// Bundled fallback: used only when the live Anthropic API query fails
-// (no credentials, offline, etc.). The live list is the source of truth.
-const CLAUDE_FALLBACK_MODELS: SelectableModel[] = [
-  { id: "claude-opus-4-8",          name: "Claude Opus 4.8",  provider: "Claude Code CLI", agentBackend: "claude-code", reasoning: true,  contextWindow: 1_000_000 },
-  { id: "claude-sonnet-5",          name: "Claude Sonnet 5",  provider: "Claude Code CLI", agentBackend: "claude-code", reasoning: true,  contextWindow: 1_000_000 },
-  { id: "claude-fable-5",           name: "Claude Fable 5",   provider: "Claude Code CLI", agentBackend: "claude-code", reasoning: true,  contextWindow: 1_000_000 },
-  { id: "claude-haiku-4-5-20251001",name: "Claude Haiku 4.5", provider: "Claude Code CLI", agentBackend: "claude-code", reasoning: false, contextWindow: 200_000   },
-];
+function promptBlock(session: SessionState): PromptBlockReason | null {
+  if (session.restoreReady) return "restore";
+  return session.modelChoiceRequired ? "model" : null;
+}
 
-interface AnthropicApiModel {
-  id: string;
-  display_name?: string;
-  max_input_tokens?: number;
-  capabilities?: {
-    effort?: { supported?: boolean };
-    thinking?: { supported?: boolean };
+function workflowPostTarget(session: SessionState): vscode.Webview {
+  // The watcher uses only postMessage. Follow the current view without retaining a disposed one.
+  return { postMessage: (message: ExtensionToWebviewMessage) => session.webview?.postMessage(message) ?? Promise.resolve(false) } as vscode.Webview;
+}
+
+function approvedCliPaths(config: vscode.WorkspaceConfiguration): { claude: string; codex: string } {
+  // Discovery runs executables on chat startup. Never read merged workspace settings here.
+  const approved = (key: string, fallback: string) => {
+    const value = config.inspect<string>(key)?.globalValue;
+    return typeof value === "string" && value.trim() ? value : fallback;
   };
+  return { claude: approved("claudeCodePath", "claude"), codex: approved("codexPath", "codex") };
 }
-
-interface ClaudeCredentials {
-  claudeAiOauth?: { accessToken?: string; expiresAt?: number };
-}
-
-const CLAUDE_MODELS_TTL_MS = 30 * 60 * 1000;
-const CLAUDE_MODELS_NEGATIVE_TTL_MS = 60 * 1000;
-const CLAUDE_MODELS_FETCH_TIMEOUT_MS = 5000;
-let claudeModelsCache: { at: number; models: SelectableModel[]; ttl: number } | null = null;
-
-async function readClaudeOauthToken(): Promise<string | null> {
-  try {
-    const raw = await fs.promises.readFile(path.join(os.homedir(), ".claude", ".credentials.json"), "utf-8");
-    const creds = JSON.parse(raw) as ClaudeCredentials;
-    const token = creds.claudeAiOauth?.accessToken;
-    return token || null;
-  } catch {
-    return null;
-  }
-}
-
-async function fetchClaudeModelsFromApi(token: string): Promise<SelectableModel[] | null> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), CLAUDE_MODELS_FETCH_TIMEOUT_MS);
-  try {
-    const res = await fetch("https://api.anthropic.com/v1/models?limit=100", {
-      headers: {
-        "Authorization": `Bearer ${token}`,
-        "anthropic-version": "2023-06-01",
-        "anthropic-beta": "oauth-2025-04-20",
-      },
-      signal: controller.signal,
-    });
-    if (!res.ok) return null;
-    const body = await res.json() as { data?: AnthropicApiModel[] };
-    if (!Array.isArray(body.data)) return null;
-    return body.data
-      .filter(m => typeof m.id === "string" && m.id.startsWith("claude-"))
-      .map(m => ({
-        id: m.id,
-        name: m.display_name || m.id,
-        provider: "Claude Code CLI" as const,
-        agentBackend: "claude-code" as const,
-        reasoning: Boolean(m.capabilities?.effort?.supported || m.capabilities?.thinking?.supported),
-        contextWindow: m.max_input_tokens ?? 200_000,
-      }));
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function loadClaudeCodeModels(): Promise<SelectableModel[]> {
-  const now = Date.now();
-  if (claudeModelsCache && now - claudeModelsCache.at < claudeModelsCache.ttl) {
-    return claudeModelsCache.models;
-  }
-  const token = await readClaudeOauthToken();
-  if (token) {
-    const live = await fetchClaudeModelsFromApi(token);
-    if (live && live.length > 0) {
-      claudeModelsCache = { at: now, models: live, ttl: CLAUDE_MODELS_TTL_MS };
-      return live;
-    }
-  }
-  claudeModelsCache = { at: now, models: CLAUDE_FALLBACK_MODELS, ttl: CLAUDE_MODELS_NEGATIVE_TTL_MS };
-  return CLAUDE_FALLBACK_MODELS;
-}
-
-interface CodexModelsCacheEntry {
-  slug: string;
-  display_name: string;
-  default_reasoning_level?: string;
-  supported_reasoning_levels?: unknown[];
-  visibility?: string;
-}
-
-// Fallback model list shown when Codex is installed but hasn't populated its cache yet
-// (i.e. has never been run). These are the canonical Codex models as of early 2025.
-const CODEX_DEFAULT_MODELS: SelectableModel[] = [
-  { id: "codex-mini-latest", name: "Codex Mini (Latest)", provider: "OpenAI", agentBackend: "codex", reasoning: true, contextWindow: 200_000 },
-  { id: "o4-mini",           name: "o4-mini",             provider: "OpenAI", agentBackend: "codex", reasoning: true, contextWindow: 200_000 },
-];
-
-function isCodexBinaryAvailable(): boolean {
-  const candidates = process.platform === "win32"
-    ? ["codex.cmd", "codex"]
-    : ["codex"];
-  const searchDirs = (process.env.PATH || "").split(process.platform === "win32" ? ";" : ":");
-  for (const bin of candidates) {
-    for (const dir of searchDirs) {
-      try {
-        const full = path.join(dir, bin);
-        if (fs.statSync(full).isFile()) return true;
-      } catch { /* not there */ }
-    }
-  }
-  return false;
-}
-
-async function loadCodexModels(): Promise<SelectableModel[]> {
-  try {
-    const cachePath = path.join(os.homedir(), ".codex", "models_cache.json");
-    const raw = await fs.promises.readFile(cachePath, "utf-8");
-    const cache = JSON.parse(raw) as { models: CodexModelsCacheEntry[] };
-    return cache.models
-      .filter(m => m.visibility !== "hide")
-      .map(m => ({
-        id: m.slug,
-        name: m.display_name,
-        provider: "OpenAI" as const,
-        agentBackend: "codex" as const,
-        reasoning: Array.isArray(m.supported_reasoning_levels) && m.supported_reasoning_levels.length > 1,
-        contextWindow: 200_000,
-      }));
-  } catch {
-    // Cache not yet populated (Codex installed but never run). Fall back to
-    // binary detection so the model picker still shows Codex options.
-    if (isCodexBinaryAvailable()) return CODEX_DEFAULT_MODELS;
-    return [];
-  }
-}
-
-async function getSelectableModels(): Promise<SelectableModel[]> {
-  const [claude, codex] = await Promise.all([loadClaudeCodeModels(), loadCodexModels()]);
-  return [...claude, ...codex];
-}
-
-function resolveModelInfo(id: string): SelectableModel {
-  const cached = claudeModelsCache?.models.find(m => m.id === id);
-  if (cached) return cached;
-  const found = CLAUDE_FALLBACK_MODELS.find(m => m.id === id);
-  if (found) return found;
-  // Fallback for unknown IDs
-  const claudeMatch = id.toLowerCase().match(/^claude-(\w+)-(\d+)-(\d+)(?:-.*)?$/);
-  if (claudeMatch) {
-    const family = claudeMatch[1].charAt(0).toUpperCase() + claudeMatch[1].slice(1);
-    return { id, name: `Claude ${family} ${claudeMatch[2]}.${claudeMatch[3]}`, provider: "Claude Code CLI", agentBackend: "claude-code", reasoning: true, contextWindow: 200_000 };
-  }
-  // Unknown non-Claude ID — assume it's a Codex model
-  return { id, name: id, provider: "OpenAI", agentBackend: "codex", reasoning: false, contextWindow: 200_000 };
-}
-
-function agentBackendForModel(modelId: string): "claude-code" | "codex" {
-  return resolveModelInfo(modelId).agentBackend;
-}
-
-const THINKING_LEVELS = ["off", "low", "medium", "high", "xhigh"] as const;
-
-const EFFORT_MAP: Record<string, string> = {
-  off: "low",
-  minimal: "low",
-  low: "low",
-  medium: "medium",
-  high: "high",
-  xhigh: "max",
-};
 
 const CLAUDE_CODE_COMMANDS = [
   { name: "compact", description: "Compact conversation context", source: "claude-code" },
@@ -281,8 +158,61 @@ const CLAUDE_CODE_COMMANDS = [
 export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = "rokketWrapper.sidebarView";
   private webviewView?: vscode.WebviewView;
+  private sidebarViewDisposable?: vscode.Disposable;
   private sessions: Map<string, SessionState> = new Map();
   private output: vscode.OutputChannel;
+  private catalog: SelectableModel[] = [];
+  private discovery?: { key: string; expires: number; result: Promise<SelectableModel[]> };
+
+  private async loadModels(session: SessionState): Promise<SelectableModel[]> {
+    const config = vscode.workspace.getConfiguration("rokketWrapper");
+    const { claude, codex } = approvedCliPaths(config);
+    const key = JSON.stringify([claude, codex]);
+    if (!this.discovery || this.discovery.key !== key || this.discovery.expires < Date.now()) {
+      this.discovery = { key, expires: Date.now() + 60_000, result: discoverModels(claude, codex) };
+    }
+    const discovery = this.discovery;
+    const models = await discovery.result;
+    if (this.discovery !== discovery) return this.loadModels(session);
+    if (this.catalog !== models) {
+      this.catalog = models;
+      for (const open of this.sessions.values()) {
+        if (!open.selectionLoaded) continue;
+        const model = this.modelInfo(open);
+        open.selectedEffort = validEffort(model ?? undefined, open.selectedEffort);
+        if (open.provider) open.provider.effort = open.selectedEffort;
+        if (open.webview) {
+          this.postToWebview(open.webview, { type: "available_models", models });
+          this.postToWebview(open.webview, { type: "state", data: { model, thinkingLevel: open.selectedEffort ?? "off" } });
+        }
+      }
+    }
+    if (!session.selectionLoaded) {
+      const saved = this.context.globalState.get<string>(RokketWrapperWebviewProvider.LAST_MODEL_KEY) ?? null;
+      const preferred = config.get<Backend>("agentProvider", "claude-code");
+      const selection = this.context.globalState.get<{ id: string; backend: Backend }>(RokketWrapperWebviewProvider.LAST_MODEL_SELECTION_KEY);
+      const selected = selection && selection.id === saved && (selection.backend === "codex" || selection.backend === "claude-code")
+        ? this.modelForBackend(saved, selection.backend)
+        : selectModel(models, saved);
+      session.modelChoiceRequired = saved !== null && !selected;
+      session.selectedModel = selected?.id ?? null;
+      session.selectedBackend = selected?.agentBackend ?? preferred;
+      session.selectedEffort = validEffort(selected, this.context.globalState.get(RokketWrapperWebviewProvider.LAST_THINKING_KEY));
+      session.selectionLoaded = true;
+    }
+    return models;
+  }
+
+  private modelInfo(session: SessionState, id = session.selectedModel ?? session.activeModel) {
+    return this.modelForBackend(id, session.selectedBackend) ?? null;
+  }
+
+  private modelForBackend(id: string | null, backend: Backend): SelectableModel | undefined {
+    const exact = this.catalog.find(model => model.id === id && model.agentBackend === backend);
+    if (exact) return exact;
+    const fallback = selectModel([], id, backend);
+    return fallback && { ...fallback, agentBackend: backend, provider: backend === "codex" ? "OpenAI" : "Claude Code CLI" };
+  }
   private sessionCounter = 0;
   private sidebarSessionId: string | null = null;
   private statusCallback?: (status: StatusBarUpdate) => void;
@@ -352,12 +282,22 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
         const s = this.sessions.get(sessionId);
         if (!s) return undefined;
         return {
-          client: s.provider ? {
-            abort: () => s.provider!.abort(),
+          // Preserve the conversation and restore gate while the bridge waits for reattachment.
+          client: s.webview && (s.provider || s.launchOnTelegram) ? {
+            abort: () => this.abortSession(s, sessionId),
             prompt: (message: string, images?: import("./telegram/bridge").BridgeImage[]) =>
-              s.provider!.prompt(message, images),
+              this.withPromptPreparation(sessionId, async isCurrent => {
+                if ((s.launchPromise || !s.provider) && !await this.launchProvider(sessionId, s.workingDir)) {
+                  throw new Error("Provider did not start.");
+                }
+                if (!isCurrent() || !s.provider) throw new Error("Telegram prompt was canceled.");
+                await this.promptProvider(s, message, images);
+                if (!isCurrent()) throw new Error("Telegram prompt was canceled.");
+              }, { telegram: true }),
           } : null,
-          isStreaming: s.isStreaming,
+          isStreaming: s.isStreaming || s.pendingPrompt !== null,
+          conversation: s.deliveryEpoch,
+          restoreReady: s.restoreReady,
         };
       },
       bridgeLogger,
@@ -396,13 +336,14 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
     });
     this.bridge.setOnRestartRequest(async (sessionId) => {
       const session = this.sessions.get(sessionId);
-      if (!session?.webview) return false;
-      try {
-        await this._doLaunchProvider(session.webview, sessionId);
+      if (!session?.webview || session.restore) return false;
+      if (!session.launchPromise && session.provider && session.selectedBackend === "codex") {
+        // Codex starts a new process for every prompt; abort without discarding its thread.
+        await this.abortSession(session, sessionId);
+        this.markProviderRunning(session);
         return true;
-      } catch {
-        return false;
       }
+      return this.launchProvider(sessionId);
     });
 
     return this.topicManager;
@@ -677,20 +618,15 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
     _context: vscode.WebviewViewResolveContext,
     _token: vscode.CancellationToken
   ): void {
+    this.sidebarViewDisposable?.dispose();
     this.webviewView = webviewView;
 
-    let sessionId: string;
-    const existingProvider = this.sidebarSessionId ? this.getSession(this.sidebarSessionId).provider : null;
-    if (this.sidebarSessionId && existingProvider?.isRunning()) {
-      sessionId = this.sidebarSessionId;
-      this.getSession(sessionId).webview = webviewView.webview;
-      this._bindProviderListeners(existingProvider, webviewView.webview, sessionId, this.getSession(sessionId).selectedBackend);
-      this.output.appendLine(`[${sessionId}] Sidebar re-resolved — reusing existing session`);
-    } else {
-      if (this.sidebarSessionId) this.cleanupSession(this.sidebarSessionId);
-      sessionId = `sidebar-${++this.sessionCounter}`;
-      this.sidebarSessionId = sessionId;
-    }
+    const previousId = this.sidebarSessionId;
+    const existing = previousId !== null && this.sessions.has(previousId);
+    const sessionId = existing ? previousId : `sidebar-${++this.sessionCounter}`;
+    this.sidebarSessionId = sessionId;
+    const session = this.getSession(sessionId);
+    if (existing) this.output.appendLine(`[${sessionId}] Sidebar re-resolved; reusing existing session`);
 
     webviewView.webview.options = {
       enableScripts: true,
@@ -698,10 +634,21 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
     };
     webviewView.webview.html = getWebviewHtml(this.extensionUri, webviewView.webview, sessionId, this.getExtensionVersion());
     this.setupWebviewMessageHandling(webviewView.webview, sessionId);
+    if (session.provider) this._bindProviderListeners(session.provider, sessionId, session.selectedBackend);
+    this.sidebarViewDisposable = webviewView.onDidDispose(() => {
+      if (this.webviewView !== webviewView) return;
+      this.webviewView = undefined;
+      this.sidebarViewDisposable?.dispose();
+      this.sidebarViewDisposable = undefined;
+      // The view is transient; keep the conversation, selection and cost epoch for its replacement.
+      session.webview = null;
+      session.messageHandlerDisposable?.dispose();
+      session.messageHandlerDisposable = null;
+    });
     // The HTML rebuild above wipes any rendered live-workflow cards. Replay the
     // last snapshot of each tracked run into the fresh webview so in-flight and
     // completed cards survive a sidebar hide/show.
-    this.getSession(sessionId).workflowFsWatcher?.rebindWebview(webviewView.webview);
+    session.workflowFsWatcher?.rebindWebview(workflowPostTarget(session));
   }
 
   openInTab(): void {
@@ -745,89 +692,260 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
   // Provider launch and event binding
   // ----------------------------------------------------------------
 
-  private launchProvider(webview: vscode.Webview, sessionId: string, cwd?: string): Promise<void> {
-    const existing = this.getSession(sessionId).launchPromise;
-    if (existing) return existing;
-    const promise = this._doLaunchProvider(webview, sessionId, cwd).finally(() => {
-      this.getSession(sessionId).launchPromise = null;
+  private finishCancelledTurn(session: SessionState, sessionId: string, wasPreparing = false): void {
+    this.bridge?.clearStreamingState(sessionId);
+    session.currentAssistantText = "";
+    session.lastUserMessage = null;
+    if (!session.isStreaming && !wasPreparing) return;
+    session.isStreaming = false;
+    this.emitStatus({ isStreaming: false });
+    this.postTurnPacket(session, { type: "agent_end", messages: [] });
+  }
+
+  private async abortSession(session: SessionState, sessionId: string): Promise<void> {
+    const wasPreparing = this.cancelPromptPreparation(session);
+    const wasLaunchingRestore = session.restore !== null && session.launchPromise !== null;
+    this.finishSessionRestore(session, false);
+    this.finishCancelledTurn(session, sessionId, wasPreparing);
+    if (wasLaunchingRestore) this.postTurnPacket(session, { type: "process_status", status: "stopped" });
+    await session.provider?.abort();
+  }
+
+  private postPromptBlock(session: SessionState): void {
+    this.postToWebview(session.webview, {
+      type: "state", data: { promptBlock: promptBlock(session), restoreActive: session.restore !== null },
     });
-    this.getSession(sessionId).launchPromise = promise;
+  }
+
+  private rejectPrompt(session: SessionState, reason: PromptBlockReason | "busy", promptId?: string): void {
+    this.postToWebview(session.webview, {
+      type: "prompt_blocked", reason, ...(promptId === undefined ? {} : { promptId }),
+    } satisfies ExtensionToWebviewMessage);
+  }
+
+  private cancelPromptPreparation(session: SessionState): boolean {
+    const pending = session.pendingPrompt;
+    session.pendingPrompt = null;
+    if (pending?.unadmittedPromptId !== undefined) {
+      this.rejectPrompt(session, "busy", pending.unadmittedPromptId);
+    }
+    return pending !== null;
+  }
+
+  private finishSessionRestore(session: SessionState, restored: boolean): void {
+    const restore = session.restore;
+    if (!restore) return;
+    finishRestore(session, restored);
+    if (!restored) {
+      session.launchPromise = null;
+      const provider = restore.provider;
+      if (provider && session.provider === provider) {
+        // An incomplete summary may already have a CLI thread ID. Discard it and ignore late events.
+        session.provider = null;
+        session.activeModel = null;
+        void provider.stop().catch(() => {});
+      }
+    }
+    this.postPromptBlock(session);
+  }
+
+  private async withPromptPreparation(
+    sessionId: string,
+    run: (isCurrent: () => boolean, prompt: PromptPreparation) => Promise<void>,
+    options: { telegram?: boolean; replacingConversation?: boolean; local?: { promptId?: string } } = {},
+  ): Promise<void> {
+    const session = this.getSession(sessionId);
+    if (session.pendingPrompt || (options.replacingConversation ? session.restore !== null : session.isStreaming)) {
+      const detail = "Wait for this reply to finish or stop it before sending another prompt.";
+      if (options.telegram) throw new Error(detail);
+      if (options.local) this.rejectPrompt(session, "busy", options.local.promptId);
+      else void vscode.window.showInformationMessage(detail);
+      if (options.replacingConversation) this.postPromptBlock(session);
+      return;
+    }
+    // Reserve the turn before any launch or CLI preparation can yield.
+    const prompt: PromptPreparation = { unadmittedPromptId: options.local?.promptId };
+    session.pendingPrompt = prompt;
+    let restore: RestoreState | undefined;
+    if (options.replacingConversation) {
+      finishRestore(session, false);
+      session.deliveryEpoch = Symbol();
+      let finish!: RestoreState["finish"];
+      session.restoreReady = new Promise<boolean>(resolve => { finish = resolve; });
+      session.restore = restore = { finish, provider: null, completed: false };
+      this.postPromptBlock(session);
+    }
+    const isCurrent = () => this.sessions.get(sessionId) === session && session.pendingPrompt === prompt;
+    try {
+      await run(isCurrent, prompt);
+    } catch (err: unknown) {
+      if (isCurrent()) this.reportProviderFailure(session, sessionId, err, "prompt");
+      if (options.telegram) throw err;
+    } finally {
+      if (isCurrent()) {
+        session.pendingPrompt = null;
+        if (restore && session.restore === restore && (restore.completed || !session.isStreaming)) {
+          this.finishSessionRestore(session, restore.completed);
+        }
+      }
+    }
+  }
+
+  private markProviderRunning(session: SessionState): void {
+    session.providerFailed = false;
+    this.postTurnPacket(session, { type: "process_status", status: "running" });
+  }
+
+  private requireModelChoice(session: SessionState, webview: vscode.Webview | null): boolean {
+    if (!session.modelChoiceRequired) return false;
+    // The panel is ready for model selection, but no provider can accept a prompt yet.
+    this.postToWebview(webview, { type: "available_models", models: this.catalog });
+    this.postToWebview(webview, { type: "state", data: { model: null, thinkingLevel: "off", promptBlock: "model" } });
+    this.postTurnPacket(session, { type: "process_status", status: "running" });
+    void vscode.window.showInformationMessage(
+      "RokketWrapper could not identify the provider for your saved model. Use Select model or the Change model button in the chat header, then try again.",
+    );
+    return true;
+  }
+
+  private async promptProvider(session: SessionState, text: string, images?: Array<{ data: string; mimeType: string }>): Promise<void> {
+    const provider = session.provider;
+    if (!provider) return;
+    if (session.providerFailed) this.markProviderRunning(session);
+    await provider.prompt(text, images);
+  }
+
+  private reportProviderFailure(session: SessionState, sessionId: string, err: unknown, phase: "start" | "prompt"): void {
+    if (session.providerFailed) return;
+    session.providerFailed = true;
+    if (this.cancelPromptPreparation(session) && !session.isStreaming) {
+      this.postTurnPacket(session, { type: "agent_end", messages: [] });
+    }
+    this.finishSessionRestore(session, false);
+    session.isStreaming = false;
+    session.currentAssistantText = "";
+    session.lastUserMessage = null;
+    this.emitStatus({ isStreaming: false });
+    this.bridge?.clearStreamingState(sessionId);
+    if (!session.provider) {
+      session.workflowFsWatcher?.onProcessExit();
+      session.workflowFsWatcher = null;
+    }
+
+    const message = err instanceof Error ? err.message : String(err);
+    const name = session.selectedBackend === "codex" ? "Codex" : "Claude Code";
+    const install = session.selectedBackend === "codex" ? "@openai/codex" : "@anthropic-ai/claude-code";
+    this.output.appendLine(`[${sessionId}] ${name} ${phase} error: ${message}`);
+    const isNotFound = /ENOENT|CLI not found/i.test(message);
+    const reason = phase === "start" ? `Could not start ${name}` : `${name} could not complete the prompt`;
+    const hint = isNotFound ? `Install with npm install -g ${install}, then reload VS Code. ` : "";
+    const recovery = session.restoreReady
+      ? "Reopen the saved conversation or start a new conversation before sending a prompt."
+      : "Select Restart and resend your prompt.";
+    this.postTurnPacket(session, {
+      type: "process_exit", code: null, signal: null,
+      detail: `${reason}: ${message}. ${hint}${recovery}`,
+    });
+    this.postTurnPacket(session, { type: "process_status", status: "crashed" });
+  }
+
+  private resetConversationCost(session: SessionState): void {
+    session.accumulatedCost = 0;
+    this.emitStatus({ isStreaming: false, cost: 0 });
+  }
+
+  private launchProvider(sessionId: string, cwd?: string, restore?: RestoreState): Promise<boolean> {
+    const session = this.getSession(sessionId);
+    const existing = session.launchPromise;
+    if (existing) return existing;
+    const isCurrent = () => this.sessions.get(sessionId) === session && session.launchPromise === promise;
+    const promise: Promise<boolean> = Promise.resolve()
+      .then(() => isCurrent() && this._doLaunchProvider(sessionId, cwd, isCurrent, restore))
+      .finally(() => { if (isCurrent()) session.launchPromise = null; });
+    session.launchPromise = promise;
     return promise;
   }
 
-  private _bindProviderListeners(provider: IAgentProvider, webview: vscode.Webview, sessionId: string, agentBackend: "claude-code" | "codex" = "claude-code"): void {
+  private _bindProviderListeners(provider: IAgentProvider, sessionId: string, agentBackend: "claude-code" | "codex" = "claude-code"): void {
     // Remove any existing listeners to avoid duplicates on re-resolve
     provider.removeAllListeners();
 
     provider.on("log", (msg: string) => {
+      if (this.sessions.get(sessionId)?.provider !== provider) return;
       this.output.appendLine(`[${sessionId}] ${msg}`);
     });
 
     provider.on("system_init", (info: { sessionId: string; model: string }) => {
+      if (this.sessions.get(sessionId)?.provider !== provider) return;
       const session = this.getSession(sessionId);
       session.activeModel = info.model;
-      const wv = session.webview ?? webview;
-      const resolved = resolveModelInfo(info.model);
-      this.postToWebview(wv, {
+      const resolved = this.modelInfo(session, info.model);
+      this.postTurnPacket(session, {
         type: "state",
         data: { model: resolved },
-      } as any);
+      });
     });
 
     provider.on("agent_start", () => {
-      const wv = this.getSession(sessionId).webview ?? webview;
-      this.getSession(sessionId).isStreaming = true;
+      if (this.sessions.get(sessionId)?.provider !== provider) return;
+      const session = this.getSession(sessionId);
+      session.isStreaming = true;
       this.emitStatus({ isStreaming: true });
-      this.postToWebview(wv, { type: "agent_start" } as any);
+      this.postTurnPacket(session, { type: "agent_start" });
     });
 
     provider.on("message_chunk", (text: string) => {
+      if (this.sessions.get(sessionId)?.provider !== provider) return;
       const session = this.getSession(sessionId);
       session.currentAssistantText += text;
-      const wv = session.webview ?? webview;
-      this.postToWebview(wv, {
+      this.postTurnPacket(session, {
         type: "message_update",
         assistantMessageEvent: { type: "text_delta", delta: text },
-      } as any);
+      });
       this.bridge?.handleStreamingChunk(sessionId, text);
     });
 
     provider.on("message_end", (usage?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number }) => {
-      const wv = this.getSession(sessionId).webview ?? webview;
-      this.postToWebview(wv, {
+      if (this.sessions.get(sessionId)?.provider !== provider) return;
+      const session = this.getSession(sessionId);
+      this.postTurnPacket(session, {
         type: "message_end",
         message: {
           role: "assistant",
           ...(usage ? { usage } : {}),
         },
-      } as any);
+      });
     });
 
     provider.on("tool_call", (tool: { name: string; input: unknown; id: string }) => {
-      const wv = this.getSession(sessionId).webview ?? webview;
-      this.postToWebview(wv, {
+      if (this.sessions.get(sessionId)?.provider !== provider) return;
+      const session = this.getSession(sessionId);
+      this.postTurnPacket(session, {
         type: "tool_execution_start",
         toolCallId: tool.id,
         toolName: tool.name,
         args: tool.input,
-      } as any);
-      this.bridge?.handleToolStart(sessionId, tool.id, tool.name, tool.input);
+      });
+      const input = tool.input && typeof tool.input === "object" && !Array.isArray(tool.input)
+        ? tool.input as Record<string, unknown> : {};
+      this.bridge?.handleToolStart(sessionId, tool.id, tool.name, input);
     });
 
     provider.on("tool_result", (result: { id: string; content: string; isError: boolean }) => {
-      const wv = this.getSession(sessionId).webview ?? webview;
-      this.postToWebview(wv, {
+      if (this.sessions.get(sessionId)?.provider !== provider) return;
+      const session = this.getSession(sessionId);
+      this.postTurnPacket(session, {
         type: "tool_execution_end",
         toolCallId: result.id,
         isError: result.isError,
         result: { content: [{ type: "text", text: result.content }] },
-      } as any);
+      });
       this.bridge?.handleToolEnd(result.id, result.isError, 0);
     });
 
     provider.on("agent_end", (stats: { durationMs: number; costUsd?: number; usage?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; reasoningOutput?: number }; contextWindow?: number }) => {
+      if (this.sessions.get(sessionId)?.provider !== provider) return;
       const session = this.getSession(sessionId);
-      const wv = session.webview ?? webview;
       session.isStreaming = false;
       if (stats.costUsd !== undefined) {
         session.accumulatedCost += stats.costUsd;
@@ -835,14 +953,14 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
       this.emitStatus({ isStreaming: false, cost: session.accumulatedCost });
 
       if (stats.contextWindow) {
-        this.postToWebview(wv, {
+        this.postTurnPacket(session, {
           type: "session_stats",
           data: { contextWindow: stats.contextWindow },
-        } as any);
+        });
       }
 
       if (stats.usage || stats.costUsd !== undefined) {
-        this.postToWebview(wv, {
+        this.postTurnPacket(session, {
           type: "cost_update",
           runId: sessionId,
           turnCost: stats.costUsd ?? 0,
@@ -854,11 +972,15 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
             cacheWrite: stats.usage?.cacheWrite ?? 0,
             reasoningOutput: stats.usage?.reasoningOutput,
           },
-        } as any);
+        } satisfies Extract<ExtensionToWebviewMessage, { type: "cost_update" }>);
       }
 
-      this.postToWebview(wv, { type: "agent_end", durationMs: stats.durationMs, costUsd: stats.costUsd } as any);
+      this.postTurnPacket(session, { type: "agent_end", durationMs: stats.durationMs, costUsd: stats.costUsd });
       this.bridge?.handleAgentEnd(sessionId);
+      if (session.restore?.provider === provider) {
+        session.restore.completed = true;
+        if (!session.pendingPrompt) this.finishSessionRestore(session, true);
+      }
 
       // Save assistant response to history
       if (session.currentAssistantText.trim()) {
@@ -876,83 +998,56 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
     });
 
     provider.on("error", (err: Error) => {
-      const wv = this.getSession(sessionId).webview ?? webview;
-      this.output.appendLine(`[${sessionId}] Provider error: ${err.message}`);
-      this.getSession(sessionId).isStreaming = false;
-      this.emitStatus({ isStreaming: false });
-      // Process crashed/exited — retract any still-visible live workflow cards so
-      // a dead run doesn't leave a stuck "running" panel in the conversation.
-      this.getSession(sessionId).workflowFsWatcher?.onProcessExit();
-      const providerName = agentBackend === "codex" ? "Codex" : "Claude Code";
-      const providerCmd = agentBackend === "codex" ? "codex" : "claude";
-      const installHint = agentBackend === "codex"
-        ? "Install with: npm install -g @openai/codex"
-        : "Install with: npm install -g @anthropic-ai/claude-code";
-      const isNotFound = err.message.includes("ENOENT") || err.message.includes("not found");
-      const isExitCode = err.message.includes("exited with code");
-      const detail = isNotFound
-        ? `${providerName} CLI not found. ${installHint}. Then restart VS Code.`
-        : isExitCode
-          ? `${providerName} crashed. ${err.message}`
-          : `${providerName} error: ${err.message}. Make sure '${providerCmd}' is installed and in your PATH.`;
-      this.postToWebview(wv, {
-        type: "process_exit",
-        code: null,
-        signal: null,
-        detail,
-      });
-      this.postToWebview(wv, { type: "process_status", status: "crashed" } as ExtensionToWebviewMessage);
+      const session = this.sessions.get(sessionId);
+      if (session?.provider !== provider || session.providerFailed) return;
+      // Codex.stop() cancels only the current process. Keep the instance and its thread ID.
+      if (session.restore?.provider !== provider) {
+        if (agentBackend !== "codex") session.provider = null;
+        void provider.stop().catch(() => {});
+      }
+      this.reportProviderFailure(session, sessionId, err, "prompt");
     });
   }
 
-  private async _doLaunchProvider(webview: vscode.Webview, sessionId: string, cwd?: string): Promise<void> {
-    const workspaceFolders = vscode.workspace.workspaceFolders;
-    const workingDir = cwd || workspaceFolders?.[0]?.uri.fsPath || process.cwd();
-    const config = vscode.workspace.getConfiguration("rokketWrapper");
-    const claudePath = config.get<string>("claudeCodePath", "") || "claude";
-
-    this.postToWebview(webview, { type: "process_status", status: "starting" } as ExtensionToWebviewMessage);
-
+  private async _doLaunchProvider(sessionId: string, cwd: string | undefined, isCurrent: () => boolean, restore?: RestoreState): Promise<boolean> {
     const session = this.getSession(sessionId);
-    // Relaunch (session switch / restart / cold start): retract any live cards
-    // from the previous provider and tear down its watcher before starting fresh,
-    // so a stale "running" card can't strand and timers don't leak.
-    session.workflowFsWatcher?.onProcessExit();
-    session.workflowFsWatcher = null;
-    // Re-derive backend from model at launch time — session.selectedBackend may lag behind
-    // if set_model hasn't arrived yet when a prompt auto-triggers launch.
-    // Fall back to globalState so we never launch the wrong provider on cold start.
-    const resolvedModel = session.selectedModel
-      ?? this.context.globalState.get<string>(RokketWrapperWebviewProvider.LAST_MODEL_KEY)
-      ?? null;
-    if (resolvedModel && !session.selectedModel) {
-      session.selectedModel = resolvedModel;
-    }
-    const agentBackend = resolvedModel
-      ? agentBackendForModel(resolvedModel)
-      : session.selectedBackend;
-    session.selectedBackend = agentBackend;
-    let provider: IAgentProvider;
-    if (agentBackend === "codex") {
-      const codexBase = config.get<string>("codexPath", "") || (process.platform === "win32" ? "codex.cmd" : "codex");
-      const cp = new CodexProvider(codexBase);
-      cp.model = resolvedModel;
-      provider = cp;
-    } else {
-      const cp = new ClaudeCodeProvider(claudePath);
-      cp.model = resolvedModel;
-      cp.effort = session.selectedEffort;
-      provider = cp;
-    }
-    this._bindProviderListeners(provider, webview, sessionId, agentBackend);
-    session.provider = provider;
-
-    this.output.appendLine(`[${sessionId}] _doLaunchProvider: model=${resolvedModel ?? "null"} resolvedBackend=${agentBackend}`);
+    const workingDir = cwd || session.workingDir || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || process.cwd();
+    session.workingDir = workingDir;
+    session.launchOnTelegram = false;
+    session.providerFailed = false;
+    this.postTurnPacket(session, { type: "process_status", status: "starting" });
+    let provider: IAgentProvider | null = null;
     try {
+      // Retract live cards from the previous process before starting fresh.
+      session.workflowFsWatcher?.onProcessExit();
+      session.workflowFsWatcher = null;
+      if (session.provider) {
+        const previous = session.provider;
+        session.provider = null;
+        this.finishCancelledTurn(session, sessionId);
+        await previous.stop();
+      }
+      await this.loadModels(session);
+      if (!isCurrent()) return false;
+      if (this.requireModelChoice(session, session.webview)) {
+        session.launchOnTelegram = true;
+        return false;
+      }
+      const agentBackend = session.selectedBackend;
+      const cliPaths = () => approvedCliPaths(vscode.workspace.getConfiguration("rokketWrapper"));
+      provider = agentBackend === "codex" ? new CodexProvider(() => cliPaths().codex) : new ClaudeCodeProvider(cliPaths().claude);
+      provider.model = cliModel(session.selectedModel);
+      provider.effort = session.selectedEffort;
+      this._bindProviderListeners(provider, sessionId, agentBackend);
+      session.provider = provider;
+      if (restore) restore.provider = provider;
+
+      this.output.appendLine(`[${sessionId}] _doLaunchProvider: model=${provider.model ?? "null"} resolvedBackend=${agentBackend}`);
       await provider.start(workingDir);
+      if (!isCurrent() || session.provider !== provider || session.providerFailed) return false;
       this.output.appendLine(`[${sessionId}] ${agentBackend} provider started in ${workingDir}`);
-      this.postToWebview(webview, { type: "process_status", status: "running" } as ExtensionToWebviewMessage);
-      this.postToWebview(webview, {
+      this.markProviderRunning(session);
+      this.postToWebview(session.webview, {
         type: "state",
         data: { telegramSyncActive: this.topicManager?.getTopicForSession(sessionId) !== undefined },
       } as any);
@@ -961,34 +1056,26 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
       // `Workflow` fan-outs. Codex writes no Claude workflow journal, so gate it
       // off there. The watcher only needs the project cwd to derive the slug.
       if (agentBackend !== "codex") {
-        const fsWatcher = new WorkflowFsWatcher(sessionId, webview, this.output, workingDir);
+        const fsWatcher = new WorkflowFsWatcher(sessionId, workflowPostTarget(session), this.output, workingDir);
         session.workflowFsWatcher = fsWatcher;
         fsWatcher.start();
       }
 
       // If this window was opened by a Telegram /launch command, auto-enable
       // Telegram sync now that the agent is up so a topic appears for it.
-      this.checkPendingTelegramLaunch(webview, sessionId).catch((err: unknown) => {
-        this.output.appendLine(`[telegram-launch] Auto-sync check failed: ${err instanceof Error ? err.message : String(err)}`);
-      });
+      if (session.webview) {
+        this.checkPendingTelegramLaunch(session.webview, sessionId).catch((err: unknown) => {
+          this.output.appendLine(`[telegram-launch] Auto-sync check failed: ${err instanceof Error ? err.message : String(err)}`);
+        });
+      }
+      return true;
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const providerName = agentBackend === "codex" ? "Codex" : "Claude Code";
-      const providerCmd = agentBackend === "codex" ? "codex" : "claude";
-      const installHint = agentBackend === "codex"
-        ? "Install with: npm install -g @openai/codex"
-        : "Install with: npm install -g @anthropic-ai/claude-code";
-      const isNotFound = msg.includes("ENOENT") || msg.includes("not found");
-      const detail = isNotFound
-        ? `${providerName} CLI not found. ${installHint}. Then restart VS Code.`
-        : `Failed to start ${providerName}: ${msg}. Make sure '${providerCmd}' is installed and in your PATH.`;
-      this.postToWebview(webview, {
-        type: "process_exit",
-        code: null,
-        signal: null,
-        detail,
-      });
-      this.postToWebview(webview, { type: "process_status", status: "crashed" } as ExtensionToWebviewMessage);
+      if (isCurrent() && session.provider === provider) {
+        session.provider = null;
+        void provider?.stop().catch(() => {});
+        this.reportProviderFailure(session, sessionId, err, "start");
+      }
+      return false;
     }
   }
 
@@ -1002,6 +1089,7 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
     if (prev) prev.dispose();
 
     const disposable = webview.onDidReceiveMessage(async (msg: Record<string, unknown>) => {
+      if (this.sessions.get(sessionId)?.webview !== webview) return;
       await this.handleWebviewMessage(webview, sessionId, msg);
     });
     this.getSession(sessionId).messageHandlerDisposable = disposable;
@@ -1018,42 +1106,30 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
         } as ExtensionToWebviewMessage);
         this.checkWhatsNew(webview).catch(() => {});
         const readySession = this.getSession(sessionId);
-        const availableModels = await getSelectableModels();
-        let persistedModel = readySession.selectedModel
-          ?? this.context.globalState.get<string>(RokketWrapperWebviewProvider.LAST_MODEL_KEY) ?? null;
-        // If the persisted model is a known Codex model slug that no longer exists in the cache, clear it.
-        if (persistedModel && agentBackendForModel(persistedModel) === "codex" &&
-            !availableModels.find(m => m.id === persistedModel)) {
-          persistedModel = availableModels.find(m => m.agentBackend === "codex")?.id ?? null;
-          this.context.globalState.update(RokketWrapperWebviewProvider.LAST_MODEL_KEY, persistedModel);
-        }
-        const currentModel = persistedModel;
-        const persistedThinking = this.context.globalState.get<string>(RokketWrapperWebviewProvider.LAST_THINKING_KEY) ?? null;
-        if (currentModel && !readySession.selectedModel) {
-          readySession.selectedModel = currentModel;
-          readySession.selectedBackend = agentBackendForModel(currentModel);
-          if (readySession.provider) readySession.provider.model = currentModel;
-        }
-        if (persistedThinking && !readySession.selectedEffort) {
-          const effort = EFFORT_MAP[persistedThinking] || null;
-          readySession.selectedEffort = persistedThinking === "off" ? null : effort;
-          if (readySession.provider) readySession.provider.effort = readySession.selectedEffort;
-        }
+        // A reattached view must be able to interrupt even while catalog discovery is pending.
+        if (readySession.restoreReady) this.postPromptBlock(readySession);
+        const models = await this.loadModels(readySession);
+        if (readySession.webview !== webview) break;
+        this.postToWebview(webview, { type: "available_models", models });
         this.postToWebview(webview, {
           type: "state",
           data: {
             telegramSyncActive: this.topicManager?.getTopicForSession(sessionId) !== undefined,
-            ...(currentModel ? { model: resolveModelInfo(currentModel) } : {}),
-            ...(persistedThinking ? { thinkingLevel: persistedThinking } : {}),
+            model: this.modelInfo(readySession),
+            isStreaming: readySession.isStreaming,
+            thinkingLevel: readySession.selectedEffort ?? "off",
+            promptBlock: promptBlock(readySession),
+            restoreActive: readySession.restore !== null,
           },
-        } as any);
+        });
         await this.sendVoiceConfig(webview);
         break;
       }
 
       case "launch": {
+        if (this.getSession(sessionId).restore) break;
         const cwd = typeof msg.cwd === "string" ? msg.cwd : undefined;
-        await this.launchProvider(webview, sessionId, cwd);
+        await this.launchProvider(sessionId, cwd);
         break;
       }
 
@@ -1064,50 +1140,63 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
 
       case "prompt": {
         const text = typeof msg.text === "string" ? msg.text : typeof msg.message === "string" ? msg.message : "";
-        const hasImages = Array.isArray(msg.images) && msg.images.length > 0;
-        if (!text.trim() && !hasImages) break;
-        const session = this.getSession(sessionId);
-        if (!session.provider) {
-          await this.launchProvider(webview, sessionId);
-        }
-
-        // Initialize conversation on first prompt
-        if (!session.conversationId) {
-          session.conversationId = generateConversationId();
-          session.conversationMessages = [];
-          session.currentAssistantText = "";
-        }
-
-        // Record user message
-        session.conversationMessages.push({
-          role: "user",
-          text,
-          timestamp: Date.now(),
-        });
-        session.lastUserMessage = text;
-
         const images = Array.isArray(msg.images) ? msg.images : undefined;
-        try {
-          await session.provider!.prompt(text, images);
-        } catch (err: unknown) {
-          const errMsg = err instanceof Error ? err.message : String(err);
-          this.output.appendLine(`[${sessionId}] Prompt error: ${errMsg}`);
-          this.postToWebview(webview, { type: "voice_error", message: errMsg } as any);
+        if (!text.trim() && !images?.length) break;
+        const session = this.getSession(sessionId);
+        const promptId = typeof msg.promptId === "string" ? msg.promptId : undefined;
+        const reason = promptBlock(session);
+        if (reason) {
+          this.rejectPrompt(session, reason, promptId);
+          break;
         }
+        await this.withPromptPreparation(sessionId, async (isCurrent, preparation) => {
+          if (!session.selectionLoaded) await this.loadModels(session);
+          if (!isCurrent() || session.webview !== webview) return;
+          if (this.requireModelChoice(session, session.webview)) {
+            session.launchOnTelegram = true;
+            this.rejectPrompt(session, "model", promptId);
+            return;
+          }
+          if (promptId !== undefined) {
+            preparation.unadmittedPromptId = undefined;
+            this.postToWebview(webview, { type: "prompt_accepted", promptId } satisfies ExtensionToWebviewMessage);
+          }
+          if ((session.launchPromise || !session.provider) && !await this.launchProvider(sessionId)) return;
+          if (!isCurrent() || !session.provider) return;
+
+          if (!session.conversationId) {
+            session.conversationId = generateConversationId();
+            session.conversationMessages = [];
+            session.currentAssistantText = "";
+          }
+          session.conversationMessages.push({ role: "user", text, timestamp: Date.now() });
+          session.lastUserMessage = text;
+          await this.promptProvider(session, text, images);
+        }, { local: { promptId } });
         break;
       }
 
+      case "interrupt":
       case "abort": {
-        const session = this.getSession(sessionId);
-        await session.provider?.abort();
+        await this.abortSession(this.getSession(sessionId), sessionId);
         break;
       }
 
       case "stop": {
         const session = this.getSession(sessionId);
-        await session.provider?.stop();
+        const wasPreparing = this.cancelPromptPreparation(session);
+        session.deliveryEpoch = Symbol();
+        session.launchOnTelegram = false;
+        const provider = session.provider;
         session.provider = null;
-        this.postToWebview(webview, { type: "process_status", status: "stopped" } as ExtensionToWebviewMessage);
+        session.launchPromise = null;
+        this.finishSessionRestore(session, false);
+        this.finishCancelledTurn(session, sessionId, wasPreparing);
+        const stoppedEpoch = session.deliveryEpoch;
+        await provider?.stop();
+        if (session.deliveryEpoch === stoppedEpoch && !session.pendingPrompt && !session.provider && !session.launchPromise) {
+          this.postTurnPacket(session, { type: "process_status", status: "stopped" });
+        }
         break;
       }
 
@@ -1168,86 +1257,103 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
         break;
 
       case "launch_gsd": {
+        const session = this.getSession(sessionId);
+        if (session.provider && !session.launchPromise && !msg.cwd) {
+          this.markProviderRunning(session);
+          this.postToWebview(webview, { type: "state", data: { isStreaming: session.isStreaming } });
+          break;
+        }
+        if (session.restore) break;
         const cwd = typeof msg.cwd === "string" ? msg.cwd : undefined;
-        await this.launchProvider(webview, sessionId, cwd);
+        await this.launchProvider(sessionId, cwd);
         break;
       }
 
       case "get_available_models": {
-        this.postToWebview(webview, { type: "available_models", models: await getSelectableModels() } as any);
+        const models = await this.loadModels(this.getSession(sessionId));
+        this.postToWebview(webview, { type: "available_models", models });
         break;
       }
 
       case "set_model": {
-        const modelId = typeof msg.modelId === "string" ? msg.modelId : null;
         const session = this.getSession(sessionId);
-        const newBackend = modelId ? agentBackendForModel(modelId) : "claude-code";
-        const backendChanged = newBackend !== session.selectedBackend;
-        session.selectedModel = modelId;
-        session.selectedBackend = newBackend;
-        if (session.provider) {
-          if (backendChanged) {
-            // Provider type changed — stop existing provider; next prompt will create a new one.
-            // Also clear its model so if ensureProcess fires on the stale object it won't spawn
-            // with a mismatched model (handles the resolveShellEnv async race).
-            session.provider.model = null;
-            session.provider.stop().catch(() => { /* best effort */ });
-            session.provider = null;
-          } else {
-            session.provider.model = modelId;
-          }
+        const rejectBusy = () => {
+          if (!session.pendingPrompt && !session.isStreaming) return false;
+          this.postToWebview(webview, { type: "state", data: { model: this.modelInfo(session) } });
+          void vscode.window.showInformationMessage("Wait for this reply to finish before switching models.");
+          return true;
+        };
+        if (rejectBusy()) break;
+        const models = await this.loadModels(session);
+        if (rejectBusy()) break;
+        const selected = models.find(m => m.id === msg.modelId && m.provider === msg.provider);
+        if (!selected) {
+          this.postToWebview(webview, { type: "state", data: { model: this.modelInfo(session) } });
+          break;
         }
-        this.context.globalState.update(RokketWrapperWebviewProvider.LAST_MODEL_KEY, modelId);
-        this.output.appendLine(`[${sessionId}] Model set to: ${modelId} (backend: ${newBackend})`);
-        if (modelId) {
-          this.postToWebview(webview, {
-            type: "state",
-            data: {
-              model: resolveModelInfo(modelId),
-            },
-          } as any);
+        if (session.selectedBackend !== selected.agentBackend) {
+          session.provider?.stop().catch(() => {});
+          session.provider = null;
+          session.launchOnTelegram = true;
+          session.workflowFsWatcher?.dispose();
+          session.workflowFsWatcher = null;
         }
-        break;
-      }
-
-      case "set_thinking_level": {
-        const level = typeof msg.level === "string" ? msg.level : "off";
-        const session = this.getSession(sessionId);
-        const effort = EFFORT_MAP[level] || null;
-        session.selectedEffort = level === "off" ? null : effort;
+        session.selectedModel = selected.id;
+        if (session.modelChoiceRequired) session.launchOnTelegram = true;
+        session.modelChoiceRequired = false;
+        session.selectedBackend = selected.agentBackend;
+        session.activeModel = null;
+        session.selectedEffort = validEffort(selected, session.selectedEffort);
         if (session.provider) {
+          session.provider.model = cliModel(selected.id);
           session.provider.effort = session.selectedEffort;
         }
-        this.context.globalState.update(RokketWrapperWebviewProvider.LAST_THINKING_KEY, level);
-        this.output.appendLine(`[${sessionId}] Thinking level set to: ${level} (effort: ${effort})`);
-        this.postToWebview(webview, { type: "thinking_level_changed", level } as any);
+        const thinkingLevel = session.selectedEffort ?? "off";
+        void this.context.globalState.update(RokketWrapperWebviewProvider.LAST_MODEL_SELECTION_KEY,
+          { id: selected.id, backend: selected.agentBackend });
+        void this.context.globalState.update(RokketWrapperWebviewProvider.LAST_MODEL_KEY, selected.id);
+        void this.context.globalState.update(RokketWrapperWebviewProvider.LAST_THINKING_KEY, thinkingLevel);
+        this.postToWebview(webview, { type: "state", data: { model: selected, thinkingLevel, promptBlock: promptBlock(session) } });
         break;
       }
 
+      case "set_thinking_level":
       case "cycle_thinking_level": {
         const session = this.getSession(sessionId);
-        const currentEffort = session.selectedEffort;
-        const currentIdx = THINKING_LEVELS.findIndex(l => EFFORT_MAP[l] === currentEffort);
-        const nextIdx = (currentIdx + 1) % THINKING_LEVELS.length;
-        const nextLevel = THINKING_LEVELS[nextIdx];
-        const effort = EFFORT_MAP[nextLevel] || null;
-        session.selectedEffort = nextLevel === "off" ? null : effort;
-        if (session.provider) {
-          session.provider.effort = session.selectedEffort;
-        }
-        this.context.globalState.update(RokketWrapperWebviewProvider.LAST_THINKING_KEY, nextLevel);
-        this.output.appendLine(`[${sessionId}] Thinking cycled to: ${nextLevel} (effort: ${effort})`);
-        this.postToWebview(webview, { type: "thinking_level_changed", level: nextLevel } as any);
+        await this.loadModels(session);
+        const model = this.modelInfo(session);
+        const levels = [null, ...(model?.effortLevels ?? [])];
+        const requested = msg.type === "cycle_thinking_level"
+          ? levels[(levels.indexOf(session.selectedEffort) + 1) % levels.length] : msg.level;
+        session.selectedEffort = validEffort(model ?? undefined, requested);
+        if (session.provider) session.provider.effort = session.selectedEffort;
+        const level = session.selectedEffort ?? "off";
+        void this.context.globalState.update(RokketWrapperWebviewProvider.LAST_THINKING_KEY, level);
+        this.postToWebview(webview, { type: "thinking_level_changed", level });
         break;
       }
 
       case "new_conversation": {
         const session = this.getSession(sessionId);
-        session.provider?.resetSession();
+        const hadRestore = session.restoreReady !== undefined;
+        session.pendingPrompt = null;
+        finishRestore(session, false);
+        session.restoreReady = undefined;
+        session.deliveryEpoch = Symbol();
+        const previous = session.provider;
+        const wasLaunching = session.launchPromise !== null;
+        session.launchOnTelegram ||= previous !== null || wasLaunching || hadRestore;
+        // Detach before resetting so an old provider cannot publish with the new epoch.
+        session.provider = null;
+        session.launchPromise = null;
+        previous?.resetSession();
+        this.finishCancelledTurn(session, sessionId);
+        session.costEpoch = typeof msg.costEpoch === "string" ? msg.costEpoch : undefined;
+        this.resetConversationCost(session);
+        if (wasLaunching || hadRestore) this.markProviderRunning(session);
+        if (hadRestore) this.postPromptBlock(session);
         session.conversationId = null;
         session.conversationMessages = [];
-        session.currentAssistantText = "";
-        session.lastUserMessage = null;
         // Retract prior cards and advance the admission watermark so a previous
         // conversation's journals can't re-surface as fresh runs.
         session.workflowFsWatcher?.onNewConversation();
@@ -1270,52 +1376,50 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
         }
 
         const session = this.getSession(sessionId);
-        // Stop current provider
-        if (session.provider) {
-          await session.provider.stop();
-          session.provider = null;
-        }
-
-        // Set up for continuation
-        session.conversationId = record.id;
-        session.conversationMessages = [...record.messages];
-        session.currentAssistantText = "";
-        session.lastUserMessage = null;
-
-        // Convert history messages to AgentMessage format for display
-        const agentMessages = record.messages.map(m => ({
-          role: m.role as "user" | "assistant",
-          content: m.text,
-          timestamp: m.timestamp,
-        }));
-
-        this.postToWebview(webview, {
-          type: "session_switched",
-          state: {
-            model: session.selectedModel ? resolveModelInfo(session.selectedModel) : null,
-            isStreaming: false,
-            isCompacting: false,
-            sessionId: record.id,
-            sessionName: record.title,
-            messageCount: record.messages.length,
-            autoCompactionEnabled: false,
-            thinkingLevel: "off",
-            sessionFile: null,
-          },
-          messages: agentMessages,
-        } as any);
-
-        // Relaunch provider and inject summary for context
-        await this.launchProvider(webview, sessionId);
-        const refreshed = this.getSession(sessionId);
-        if (refreshed.provider) {
-          const summary = this.history.buildSummaryPrompt(record);
-          try {
-            await refreshed.provider.prompt(summary);
-          } catch {
-            // Best effort — the conversation is still displayed
+        await this.withPromptPreparation(sessionId, async isCurrent => {
+          if (!session.selectionLoaded) await this.loadModels(session);
+          if (!isCurrent()) return;
+          if (this.requireModelChoice(session, session.webview)) {
+            finishRestore(session, false);
+            session.restoreReady = undefined;
+            this.postPromptBlock(session);
+            return;
           }
-        }
+          if (session.launchPromise) await session.launchPromise;
+          if (!isCurrent()) return;
+          const previous = session.provider;
+          if (previous) {
+            session.provider = null;
+            this.finishCancelledTurn(session, sessionId);
+            await previous.stop();
+            if (!isCurrent()) return;
+          }
+
+          session.conversationId = record.id;
+          session.conversationMessages = [...record.messages];
+          this.resetConversationCost(session);
+          this.postToWebview(session.webview, {
+            type: "session_switched",
+            state: {
+              model: this.modelInfo(session),
+              isStreaming: false,
+              isCompacting: false,
+              sessionId: record.id,
+              sessionName: record.title,
+              messageCount: record.messages.length,
+              autoCompactionEnabled: false,
+              thinkingLevel: session.selectedEffort ?? "off",
+              sessionFile: null,
+              promptBlock: "restore",
+              restoreActive: true,
+            },
+            messages: record.messages.map(m => ({ role: m.role, content: m.text, timestamp: m.timestamp })),
+          });
+
+          if (session.restore && await this.launchProvider(sessionId, undefined, session.restore) && isCurrent()) {
+            await this.promptProvider(session, this.history.buildSummaryPrompt(record));
+          }
+        }, { replacingConversation: true });
         break;
       }
 
@@ -1325,8 +1429,11 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
           await this.history.delete(deleteId);
           const session = this.getSession(sessionId);
           if (session.conversationId === deleteId) {
+            const abort = session.restore ? this.abortSession(session, sessionId) : undefined;
+            session.deliveryEpoch = Symbol();
             session.conversationId = null;
             session.conversationMessages = [];
+            await abort;
           }
         }
         break;
@@ -1400,8 +1507,12 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
     await this.history.save(record);
   }
 
-  private postToWebview(webview: vscode.Webview, message: ExtensionToWebviewMessage | Record<string, unknown>): void {
-    webview.postMessage(message);
+  private postTurnPacket(session: SessionState, message: Record<string, unknown> & { type: ExtensionToWebviewMessage["type"] }): void {
+    this.postToWebview(session.webview, session.costEpoch === undefined ? message : { ...message, costEpoch: session.costEpoch });
+  }
+
+  private postToWebview(webview: vscode.Webview | null, message: ExtensionToWebviewMessage | Record<string, unknown>): void {
+    webview?.postMessage(message);
   }
 
   public broadcast(message: ExtensionToWebviewMessage): boolean {
@@ -1467,6 +1578,7 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
 
   private static readonly LAST_VERSION_KEY = "rokketWrapper.lastSeenVersion";
   private static readonly LAST_MODEL_KEY = "rokketWrapper.lastModel";
+  private static readonly LAST_MODEL_SELECTION_KEY = "rokketWrapper.lastModelSelection";
   private static readonly LAST_THINKING_KEY = "rokketWrapper.lastThinkingLevel";
 
   private async checkWhatsNew(webview: vscode.Webview): Promise<void> {
@@ -1495,6 +1607,9 @@ export class RokketWrapperWebviewProvider implements vscode.WebviewViewProvider 
   }
 
   async disposeAsync(): Promise<void> {
+    this.sidebarViewDisposable?.dispose();
+    this.sidebarViewDisposable = undefined;
+    this.webviewView = undefined;
     this.bridge?.stopPolling();
     if (this.topicManager) {
       try {

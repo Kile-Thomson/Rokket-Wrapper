@@ -56,6 +56,17 @@ function createMockClient(): BridgeClient {
   };
 }
 
+function deferMessage() {
+  type Message = Awaited<ReturnType<TelegramApi["sendMessage"]>>;
+  let resolve!: (message: Message) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<Message>((onResolve, onReject) => {
+    resolve = onResolve;
+    reject = onReject;
+  });
+  return { promise, resolve, reject };
+}
+
 function createLogger(): TopicManagerLogger {
   return { info: vi.fn(), warn: vi.fn() };
 }
@@ -590,13 +601,135 @@ describe("TelegramBridge", () => {
       expect(api.editMessageText).toHaveBeenCalledWith(CHAT_ID, 1, "final text", { parse_mode: "HTML" });
     });
 
-    it("clearStreamingState cancels pending timers", async () => {
-      setup([], new Map(), new Map([["s1", 300]]));
-      bridge.handleStreamingChunk("s1", "data");
+    it("clearStreamingState cancels only that session's pending edits", async () => {
+      setup([], new Map(), new Map([["s1", 300], ["s2", 400]]));
+      const chat = { id: CHAT_ID, type: "supergroup" };
+      vi.mocked(api.sendMessage)
+        .mockResolvedValueOnce({ message_id: 1, chat })
+        .mockResolvedValueOnce({ message_id: 2, chat });
+      bridge.handleStreamingChunk("s1", "cancelled edit");
+      bridge.handleStreamingChunk("s2", "unrelated edit");
       await vi.advanceTimersByTimeAsync(0);
       bridge.clearStreamingState("s1");
       await vi.advanceTimersByTimeAsync(3000);
+      expect(vi.mocked(api.editMessageText).mock.calls).toEqual([[
+        CHAT_ID, 2, "unrelated edit", { parse_mode: "HTML" },
+      ]]);
+    });
+
+    it("stops typing only for the cleared session", async () => {
+      const first = createMockClient();
+      const second = createMockClient();
+      setup([], new Map([[200, "s1"], [300, "s2"]]), new Map([["s1", 200], ["s2", 300]]), new Map([
+        ["s1", { client: first, isStreaming: false }],
+        ["s2", { client: second, isStreaming: false }],
+      ]));
+      const promptUpdate = (threadId: number, id: number): TelegramUpdate => ({
+        update_id: id,
+        message: {
+          message_id: id,
+          from: { id: 99, is_bot: false, first_name: "User" },
+          chat: { id: CHAT_ID, type: "supergroup" },
+          text: `prompt ${id}`,
+          message_thread_id: threadId,
+        },
+      });
+      await bridge._testInjectUpdates([promptUpdate(200, 1), promptUpdate(300, 2)]);
+      expect(api.sendChatAction).toHaveBeenCalledWith(CHAT_ID, "typing", { message_thread_id: 200 });
+      expect(api.sendChatAction).toHaveBeenCalledWith(CHAT_ID, "typing", { message_thread_id: 300 });
+      vi.mocked(api.sendChatAction).mockClear();
+
+      bridge.clearStreamingState("s1");
+      await vi.advanceTimersByTimeAsync(4500);
+      expect(vi.mocked(api.sendChatAction).mock.calls).toEqual([[CHAT_ID, "typing", { message_thread_id: 300 }]]);
+      expect(api.sendMessage).not.toHaveBeenCalled();
+
+      await bridge._testInjectUpdates([promptUpdate(200, 3)]);
+      expect(api.sendChatAction).toHaveBeenLastCalledWith(CHAT_ID, "typing", { message_thread_id: 200 });
+      bridge.handleAgentEnd("s1");
+      expect(api.sendMessage).toHaveBeenCalledWith(CHAT_ID, expect.stringContaining("Done  <i>0.0s</i>"), {
+        parse_mode: "HTML",
+        message_thread_id: 200,
+      });
+    });
+
+    it.each(["resolves", "rejects"])("keeps replacement edits when an old placeholder %s", async (outcome) => {
+      setup([], new Map(), new Map([["s1", 300]]));
+      const oldPlaceholder = deferMessage();
+      const chat = { id: CHAT_ID, type: "supergroup" };
+      vi.mocked(api.sendMessage)
+        .mockReturnValueOnce(oldPlaceholder.promise)
+        .mockResolvedValueOnce({ message_id: 2, chat });
+
+      bridge.handleStreamingChunk("s1", "discarded reply");
+      bridge.clearStreamingState("s1");
+      bridge.handleStreamingChunk("s1", "replacement reply");
+      await vi.advanceTimersByTimeAsync(500);
+      if (outcome === "resolves") oldPlaceholder.resolve({ message_id: 1, chat });
+      else oldPlaceholder.reject(new Error("placeholder failed"));
+      await vi.advanceTimersByTimeAsync(2500);
+
+      expect(vi.mocked(api.editMessageText).mock.calls).toEqual([[
+        CHAT_ID, 2, "replacement reply", { parse_mode: "HTML" },
+      ]]);
+    });
+
+    it.each(["resolves", "rejects"])("drops the cancelled final flush when its placeholder %s", async (outcome) => {
+      setup([], new Map(), new Map([["s1", 300]]));
+      const placeholder = deferMessage();
+      vi.mocked(api.sendMessage).mockReturnValueOnce(placeholder.promise);
+      bridge.handleStreamingChunk("s1", "partial reply");
+      bridge.handleStreamEnd("s1", "discarded final");
+      bridge.clearStreamingState("s1");
+      if (outcome === "resolves") placeholder.resolve({ message_id: 1, chat: { id: CHAT_ID, type: "supergroup" } });
+      else placeholder.reject(new Error("placeholder failed"));
+      await vi.advanceTimersByTimeAsync(3000);
+
       expect(api.editMessageText).not.toHaveBeenCalled();
+      expect(api.sendMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(["resolves", "rejects"])("delivers a normal final reply when its placeholder %s", async (outcome) => {
+      setup([], new Map(), new Map([["s1", 300]]));
+      const placeholder = deferMessage();
+      vi.mocked(api.sendMessage).mockReturnValueOnce(placeholder.promise);
+      bridge.handleStreamingChunk("s1", "partial reply");
+      bridge.handleStreamEnd("s1", "final reply");
+      if (outcome === "resolves") placeholder.resolve({ message_id: 1, chat: { id: CHAT_ID, type: "supergroup" } });
+      else placeholder.reject(new Error("placeholder failed"));
+      await vi.advanceTimersByTimeAsync(3000);
+
+      if (outcome === "resolves") {
+        expect(api.sendMessage).toHaveBeenCalledTimes(1);
+        expect(vi.mocked(api.editMessageText).mock.calls).toEqual([[CHAT_ID, 1, "final reply", { parse_mode: "HTML" }]]);
+      } else {
+        expect(api.editMessageText).not.toHaveBeenCalled();
+        expect(api.sendMessage).toHaveBeenCalledTimes(2);
+        expect(api.sendMessage).toHaveBeenLastCalledWith(CHAT_ID, "final reply", { parse_mode: "HTML", message_thread_id: 300 });
+      }
+    });
+
+    it("does not drop a new reply when an old final edit settles after clearing", async () => {
+      setup([], new Map(), new Map([["s1", 300]]));
+      const firstEdit = deferMessage();
+      const chat = { id: CHAT_ID, type: "supergroup" };
+      vi.mocked(api.sendMessage)
+        .mockResolvedValueOnce({ message_id: 1, chat })
+        .mockResolvedValueOnce({ message_id: 2, chat });
+      vi.mocked(api.editMessageText).mockReturnValueOnce(firstEdit.promise);
+
+      bridge.handleStreamingChunk("s1", "first reply");
+      await vi.advanceTimersByTimeAsync(0);
+      bridge.handleStreamEnd("s1", "first final");
+      expect(api.editMessageText).toHaveBeenCalledWith(CHAT_ID, 1, "first final", { parse_mode: "HTML" });
+      bridge.clearStreamingState("s1");
+
+      bridge.handleStreamingChunk("s1", "next reply");
+      await vi.advanceTimersByTimeAsync(0);
+      firstEdit.resolve({ message_id: 1, chat });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(api.editMessageText).toHaveBeenCalledTimes(2);
+      expect(api.editMessageText).toHaveBeenLastCalledWith(CHAT_ID, 2, "next reply", { parse_mode: "HTML" });
     });
 
     it("does nothing when granularity is off", async () => {

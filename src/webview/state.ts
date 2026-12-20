@@ -9,6 +9,7 @@ import type {
   CommandInfo,
   ProcessStatus,
   ProcessHealthStatus,
+  PromptBlockReason,
   AutoProgressData,
   ThinkingLevel,
 } from "../shared/types";
@@ -77,6 +78,7 @@ export interface AvailableModel {
   name: string;
   provider: string;
   reasoning?: boolean;
+  effortLevels?: readonly import("../shared/types").Effort[];
   contextWindow?: number;
 }
 
@@ -84,6 +86,10 @@ export interface AppState {
   entries: ChatEntry[];
   isStreaming: boolean;
   isPending: boolean;
+  hasPromptState: boolean;
+  promptBlock: PromptBlockReason | null;
+  restoreActive?: boolean;
+  pendingPromptDraft?: { promptId: string; entry: ChatEntry; text: string };
   isCompacting: boolean;
   isRetrying: boolean;
   telegramSyncActive: boolean;
@@ -99,6 +105,8 @@ export interface AppState {
   version: string;
   extensionVersion: string;
   sessionStats: SessionStats;
+  // Set by a local New Conversation and retained across history restores.
+  costEpoch?: string;
   commands: CommandInfo[];
   commandsLoaded: boolean;
   availableModels: AvailableModel[];
@@ -190,6 +198,8 @@ export const state: AppState = {
   entries: [],
   isStreaming: false,
   isPending: false,
+  hasPromptState: false,
+  promptBlock: null,
   isCompacting: false,
   isRetrying: false,
   telegramSyncActive: false,
@@ -220,6 +230,13 @@ export const state: AppState = {
   voiceProvider: "openai",
 };
 
+export function canStopTurn(): boolean {
+  if (state.restoreActive) return true;
+  // A restore failure can be delivered before the turn's terminal packet.
+  if (state.restoreActive === false && state.promptBlock === "restore") return false;
+  return state.isStreaming;
+}
+
 // ============================================================
 // ID generation
 // ============================================================
@@ -239,6 +256,10 @@ export function resetState(): void {
   state.entries = [];
   state.isStreaming = false;
   state.isPending = false;
+  state.hasPromptState = false;
+  state.promptBlock = null;
+  state.restoreActive = undefined;
+  state.pendingPromptDraft = undefined;
   state.isCompacting = false;
   state.isRetrying = false;
   state.telegramSyncActive = false;

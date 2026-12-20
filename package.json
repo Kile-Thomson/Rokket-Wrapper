@@ -1,8 +1,8 @@
 {
 	"name": "rokketek-wrapper",
-	"displayName": "Claude Code & Codex GUI – RokketWrapper",
-	"description": "A premium VS Code GUI for Claude Code and Codex CLI — streaming chat UI, Telegram relay, voice input, and tool visualizations.",
-	"version": "0.1.26",
+	"displayName": "Claude Code & Codex GUI - RokketWrapper",
+	"description": "Use Claude Code and Codex in VS Code. Choose a model and its reasoning effort, or send prompts by voice or Telegram.",
+	"version": "0.1.27",
 	"publisher": "rokketek",
 	"license": "MIT",
 	"repository": {
@@ -75,11 +75,13 @@
 				},
 				"rokketWrapper.claudeCodePath": {
 					"type": "string",
+					"scope": "machine",
 					"default": "",
 					"description": "Path to the claude executable. Leave empty to auto-discover from PATH."
 				},
 				"rokketWrapper.codexPath": {
 					"type": "string",
+					"scope": "machine",
 					"default": "",
 					"description": "Path to the codex executable. Leave empty to auto-discover from PATH."
 				},
@@ -253,28 +255,36 @@
 		"watch": "concurrently \"npm run watch:extension\" \"npm run watch:webview\"",
 		"watch:extension": "esbuild src/extension/index.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --sourcemap --watch",
 		"watch:webview": "esbuild src/webview/index.ts --bundle --outfile=dist/webview/index.js --format=iife --platform=browser --sourcemap --loader:.css=css --define:process.env.NODE_ENV=\\\"production\\\" --watch",
-		"package": "vsce package",
+		"package": "vsce package --no-dependencies",
 		"test": "vitest run",
 		"test:coverage": "vitest run --coverage",
-		"lint": "eslint src/"
+		"lint": "eslint src/",
+		"typecheck": "tsc --noEmit"
 	},
 	"devDependencies": {
 		"@eslint/js": "^10.0.1",
+		"@types/cross-spawn": "^6.0.6",
 		"@types/dompurify": "^3.0.5",
 		"@types/node": "^20.11.0",
 		"@types/vscode": "^1.94.0",
-		"@vitest/coverage-v8": "^4.1.0",
-		"@vscode/vsce": "^3.0.0",
+		"@vitest/coverage-v8": "^4.1.12",
+		"@vscode/vsce": "^4.1.1",
 		"concurrently": "^8.2.0",
-		"esbuild": "^0.27.0",
+		"esbuild": "^0.28.2",
 		"eslint": "^10.0.3",
 		"jsdom": "^28.1.0",
 		"typescript": "^5.5.0",
 		"typescript-eslint": "^8.57.0",
-		"vitest": "^4.1.0"
+		"vitest": "^4.1.12"
 	},
 	"dependencies": {
-		"dompurify": "^3.3.3",
+		"cross-spawn": "^7.1.2",
+		"dompurify": "^3.5.1",
 		"marked": "^15.0.0"
+	},
+	"overrides": {
+		"@vscode/vsce": {
+			"minimatch": "^11.0.19"
+		}
 	}
 }

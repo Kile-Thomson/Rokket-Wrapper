@@ -178,6 +178,16 @@ function removePendingDotsFromContainer(container: HTMLElement): void {
   container.querySelector(".gsd-thinking-dots")?.remove();
 }
 
+export function clearPendingDots(): void {
+  const container = currentTurnElement;
+  if (!container?.querySelector(".gsd-thinking-dots")) return;
+  removePendingDotsFromContainer(container);
+  if (!state.currentTurn && container.childElementCount === 0) {
+    container.remove();
+    currentTurnElement = null;
+  }
+}
+
 export function splitTurnForUserMessage(): void {
   if (!currentTurnElement || !state.currentTurn) return;
 
@@ -682,6 +692,7 @@ export function finalizeCurrentTurn(usage?: import("./handlers/handler-state").M
   }
 
   if (currentTurnElement) {
+    removePendingDotsFromContainer(currentTurnElement);
     currentTurnElement.classList.remove("streaming");
     if (priorTurnElements.length > 0) {
       finalizeStreamingDom(turn, currentTurnElement, usage);

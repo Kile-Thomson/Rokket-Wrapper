@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, vi, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, vi, afterEach, type Mock } from "vitest";
 
 import {
   shouldDebounce,
-  _testResetDebounce,
+  resetSendDebounce as _testResetDebounce,
   SEND_DEBOUNCE_MS,
 } from "../send-debounce";
 
@@ -118,8 +118,8 @@ describe("attachment persistence", () => {
 });
 
 describe("draft confirmation", () => {
-  let mockPostMessage: ReturnType<typeof vi.fn>;
-  let mockHasDraft: ReturnType<typeof vi.fn>;
+  let mockPostMessage: Mock<(msg: unknown) => void>;
+  let mockHasDraft: Mock<() => boolean>;
 
   beforeEach(() => {
     resetState();

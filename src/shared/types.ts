@@ -16,12 +16,12 @@
  */
 export type WebviewToExtensionMessage =
   | { type: "launch_gsd"; cwd?: string }
-  | { type: "prompt"; message: string; images?: ImageAttachment[] }
+  | { type: "prompt"; message: string; images?: ImageAttachment[]; promptId?: string }
   | { type: "steer"; message: string; images?: ImageAttachment[] }
   | { type: "follow_up"; message: string; images?: ImageAttachment[] }
   | { type: "interrupt" }
   | { type: "cancel_request" }
-  | { type: "new_conversation" }
+  | { type: "new_conversation"; costEpoch?: string }
   | { type: "set_model"; provider: string; modelId: string }
   | { type: "set_thinking_level"; level: ThinkingLevel }
   | { type: "get_state" }
@@ -88,31 +88,33 @@ export type WebviewToExtensionMessage =
  * - `"session_switched"` — session change with new state + messages
  */
 export type ExtensionToWebviewMessage =
-  | { type: "state"; data: GsdState }
-  | { type: "session_stats"; data: SessionStats | null }
-  | { type: "agent_start"; isContinuation?: boolean }
-  | { type: "agent_end"; messages: AgentMessage[] }
-  | { type: "turn_start" }
-  | { type: "turn_end"; message: AgentMessage; toolResults: AgentMessage[] }
-  | { type: "message_start"; message: AgentMessage }
-  | { type: "message_update"; message: AgentMessage; assistantMessageEvent: StreamDelta }
-  | { type: "message_end"; message: AgentMessage & { stopReason?: string; errorMessage?: string; usage?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; totalTokens?: number; cost?: { total?: number } } } }
-  | { type: "tool_execution_start"; toolCallId: string; toolName: string; args: Record<string, unknown> }
-  | { type: "tool_execution_update"; toolCallId: string; toolName: string; partialResult: ToolResult }
-  | { type: "tool_execution_end"; toolCallId: string; toolName: string; result: ToolResult; isError: boolean; durationMs?: number }
-  | { type: "auto_compaction_start"; reason: string }
-  | { type: "auto_compaction_end"; result: unknown; aborted: boolean }
-  | { type: "auto_retry_start"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
-  | { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
+  | { type: "state"; costEpoch?: string; data: Partial<GsdState> }
+  | { type: "prompt_blocked"; reason: PromptBlockReason | "busy"; promptId?: string }
+  | { type: "prompt_accepted"; promptId: string }
+  | { type: "session_stats"; costEpoch?: string; data: SessionStats | null }
+  | { type: "agent_start"; costEpoch?: string; isContinuation?: boolean }
+  | { type: "agent_end"; costEpoch?: string; messages: AgentMessage[] }
+  | { type: "turn_start"; costEpoch?: string }
+  | { type: "turn_end"; costEpoch?: string; message: AgentMessage; toolResults: AgentMessage[] }
+  | { type: "message_start"; costEpoch?: string; message: AgentMessage }
+  | { type: "message_update"; costEpoch?: string; message: AgentMessage; assistantMessageEvent: StreamDelta }
+  | { type: "message_end"; costEpoch?: string; message: AgentMessage & { stopReason?: string; errorMessage?: string; usage?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; totalTokens?: number; cost?: { total?: number } } } }
+  | { type: "tool_execution_start"; costEpoch?: string; toolCallId: string; toolName: string; args: Record<string, unknown> }
+  | { type: "tool_execution_update"; costEpoch?: string; toolCallId: string; toolName: string; partialResult: ToolResult }
+  | { type: "tool_execution_end"; costEpoch?: string; toolCallId: string; toolName: string; result: ToolResult; isError: boolean; durationMs?: number }
+  | { type: "auto_compaction_start"; costEpoch?: string; reason: string }
+  | { type: "auto_compaction_end"; costEpoch?: string; result: unknown; aborted: boolean }
+  | { type: "auto_retry_start"; costEpoch?: string; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
+  | { type: "auto_retry_end"; costEpoch?: string; success: boolean; attempt: number; finalError?: string }
   | { type: "extension_ui_request"; id: string; method: string; title?: string; message?: string; options?: string[]; allowMultiple?: boolean; placeholder?: string; prefill?: string; timeout?: number; notifyType?: string; statusKey?: string; statusText?: string; widgetKey?: string; widgetLines?: string[]; text?: string }
-  | { type: "error"; message: string }
-  | { type: "process_exit"; code: number | null; signal: string | null; detail?: string }
+  | { type: "error"; costEpoch?: string; message: string }
+  | { type: "process_exit"; costEpoch?: string; code: number | null; signal: string | null; detail?: string }
   | { type: "commands"; commands: CommandInfo[] }
   | { type: "available_models"; models: AvailableModelInfo[] }
   | { type: "bash_result"; result: BashResult }
   | { type: "thinking_level_changed"; level: ThinkingLevel }
   | { type: "config"; useCtrlEnterToSend: boolean; theme?: string; cwd?: string; version?: string; extensionVersion?: string }
-  | { type: "process_status"; status: ProcessStatus }
+  | { type: "process_status"; costEpoch?: string; status: ProcessStatus }
   | { type: "process_health"; status: ProcessHealthStatus }
   | { type: "session_list"; sessions: SessionListItem[] }
   | { type: "session_switched"; state: GsdState; messages: AgentMessage[] }
@@ -136,7 +138,8 @@ export type ExtensionToWebviewMessage =
   | { type: "extension_error"; extensionPath: string; event: string; error: string }
   | { type: "steer_persisted" }
 
-  | { type: "cost_update"; runId: string; turnCost: number; cumulativeCost: number; tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; reasoningOutput?: number } }
+  | { type: "cost_update"; costEpoch?: string; runId: string; turnCost: number; cumulativeCost: number; tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; reasoningOutput?: number } }
+  | { type: "extensions_ready" | "session_state_changed" }
   | { type: "execution_complete"; runId: string; status: string; stats?: unknown }
   | { type: "terminal_output"; data: string }
   | { type: "telegram_user_message"; text: string; images?: ImageAttachment[] }
@@ -188,8 +191,11 @@ export interface FileAttachment {
   extension: string;
 }
 
-/** Thinking budget level controlling extended thinking depth. Maps to gsd-pi's thinking budget parameter. */
-export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
+/** The stored value "off" leaves effort at the CLI default. */
+export const EFFORT_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"] as const;
+export type Effort = typeof EFFORT_LEVELS[number];
+export type ThinkingLevel = "off" | Effort;
+export type PromptBlockReason = "model" | "restore";
 
 /**
  * Core UI state sent from the extension to the webview via `{ type: "state" }` messages.
@@ -199,6 +205,10 @@ export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhi
  * uses this to drive header displays, input state, and status indicators.
  */
 export interface GsdState {
+  /** Null clears a block; omission in a state update leaves it unchanged. */
+  promptBlock?: PromptBlockReason | null;
+  /** True while a history restore is being prepared or run. */
+  restoreActive?: boolean;
   model: ModelInfo | null;
   thinkingLevel: ThinkingLevel;
   isStreaming: boolean;
@@ -337,6 +347,7 @@ export interface AvailableModelInfo {
   name?: string;
   provider: string;
   reasoning?: boolean;
+  effortLevels?: readonly Effort[];
   contextWindow?: number;
   alias?: boolean;
 }

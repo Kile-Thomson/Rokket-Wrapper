@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi, type Mock } from "vitest";
 
 import { init, handleRequest, expireAllPending, hasPending, clearAllDialogState } from "../ui-dialogs";
 
@@ -8,7 +8,7 @@ import { init, handleRequest, expireAllPending, hasPending, clearAllDialogState 
 // ============================================================
 
 let messagesContainer: HTMLElement;
-let mockVscode: { postMessage: ReturnType<typeof vi.fn> };
+let mockVscode: { postMessage: Mock<(msg: unknown) => void> };
 
 function makeRequest(overrides: Record<string, unknown> = {}) {
   return {

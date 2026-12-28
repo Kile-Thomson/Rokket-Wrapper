@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - master
+    paths-ignore:
+      - '.github/workflows/release.yml'
 
 permissions:
   contents: write
@@ -16,6 +18,9 @@ jobs:
 
   build-and-release:
     needs: verify
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha256: ${{ steps.digest.outputs.sha256 }}
     runs-on: ubuntu-latest
     if: >-
       !startsWith(github.event.head_commit.message, 'chore: bump version')
@@ -66,6 +71,15 @@ jobs:
 
       - name: Package VSIX
         run: npm run package
+
+      - name: Record the package checksum
+        id: digest
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          sum=$(sha256sum "rokketek-wrapper-$VERSION.vsix")
+          echo "sha256=${sum%% *}" >> "$GITHUB_OUTPUT"
 
       - name: Commit version bump
         if: steps.version.outputs.bumped == 'true'
@@ -145,7 +159,38 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Publish to VS Code Marketplace
+  publish:
+    needs: build-and-release
+    if: github.repository == 'Kile-Thomson/Rokket-Wrapper' && github.ref == 'refs/heads/master'
+    environment: vscode-marketplace
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.build-and-release.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /package.json
+            /package-lock.json
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Verify the GitHub release package
         env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-        run: npx --no-install vsce publish --packagePath "rokketek-wrapper-${{ steps.version.outputs.version }}.vsix"
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EXPECTED_SHA: ${{ needs.build-and-release.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          file="rokketek-wrapper-$VERSION.vsix"
+          gh release download "v$VERSION" --pattern "$file"
+          printf '%s  %s\n' "$EXPECTED_SHA" "$file" | sha256sum --check
+          unzip -p "$file" extension/package.json | jq -e --arg version "$VERSION" '.publisher == "rokketek" and .name == "rokketek-wrapper" and .version == $version'
+      - name: Publish to VS Code Marketplace
+        run: npx --no-install vsce publish --oidc --packagePath "rokketek-wrapper-$VERSION.vsix"
